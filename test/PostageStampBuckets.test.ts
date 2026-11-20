@@ -1,12 +1,14 @@
 import { expect } from './util/chai';
-import { ethers, network } from 'hardhat';
+import { deployments, ethers, network } from 'hardhat';
 import { BigNumber, Contract, Signer } from 'ethers';
 
 // PostageStamp keeps sums for each bucket of the normalised balance scale instead of a sorted tree of the
 // batches. These tests check the bucket accounting. The last tests run random batch histories on
-// PostageStamp and on master's PostageStamp (PostageStampReference) in the same blocks, and compare the pots:
-// the bucket pot is never more than the reference pot, it is behind by less than one bucket for each chunk in
-// the current bucket, and it is equal when all batches are expired.
+// PostageStamp and on master's PostageStamp (PostageStampReference) in the same blocks, and compare them:
+// - the batch views of each live batch are equal after each step, and an expired batch has zero views;
+// - validChunkCount is master's value plus the expired batches of the current bucket;
+// - the bucket pot is never more than the reference pot, it is behind by less than one bucket for each chunk in
+//   the current bucket, and it is equal when all batches are expired.
 
 const { keccak256, solidityPack, defaultAbiCoder } = ethers.utils;
 const ZERO = ethers.constants.HashZero;
@@ -129,7 +131,22 @@ describe('PostageStamp bucket accounting', function () {
     await expect(stamp.createBatch(me, 0, 65, 16, ZERO, false)).to.be.revertedWith('InvalidDepth()');
   });
 
-  describe('pot matches master PostageStamp', function () {
+  describe('matches master PostageStamp', function () {
+    let expiredInCurrentBucketChecks = 0;
+    // The local deploy fixture (deploy/local/010_deploy_cluster.ts) mines a block each 5 seconds. Such a block
+    // can separate the two transactions of one step, or come between two reads. Stop it for these tests, and
+    // start it again after them if the fixture ran.
+    before(async function () {
+      await network.provider.send('evm_setIntervalMining', [0]);
+    });
+    after(async function () {
+      if (Object.keys(await deployments.all()).length > 0) {
+        await network.provider.send('evm_setIntervalMining', [5000]);
+      }
+      // At least one history checks validChunkCount with expired batches in the current bucket.
+      expect(expiredInCurrentBucketChecks).to.be.gt(0);
+    });
+
     // Deterministic PRNG so a history can be replayed.
     function rng(seed: number) {
       let x = seed >>> 0 || 1;
@@ -175,8 +192,35 @@ describe('PostageStamp bucket accounting', function () {
           };
         };
 
+        // The batch views of both contracts in the same block. A batch that is alive has the same views in
+        // both. An expired batch has zero views in PostageStamp at once; master shows it until expireLimited
+        // deletes it. After the expiry in master (swept), the views of all batches are equal.
+        const AddressZero = ethers.constants.AddressZero;
+        const seen = { alive: 0, hiddenBeforeExpiry: 0, expiredInCurrentBucket: 0 };
+        const views = async (step: number, swept: boolean) => {
+          const o = await buckets.currentTotalOutPayment();
+          expect(o).to.eq(await reference.currentTotalOutPayment());
+          for (const b of ids) {
+            const [rb, bb] = await Promise.all([reference.batches(b.id), buckets.batches(b.id)]);
+            const at = `step ${step} batch ${b.id.slice(0, 10)}`;
+            if (rb.owner !== AddressZero && rb.normalisedBalance.gt(o)) {
+              expect([...bb].map(String), at).to.deep.eq([...rb].map(String));
+              expect(await buckets.remainingBalance(b.id), at).to.eq(await reference.remainingBalance(b.id));
+              expect(await buckets.batchOwner(b.id), at).to.eq(await reference.batchOwner(b.id));
+              expect(await buckets.batchDepth(b.id), at).to.eq(await reference.batchDepth(b.id));
+              expect(await buckets.batchBucketDepth(b.id), at).to.eq(await reference.batchBucketDepth(b.id));
+              seen.alive++;
+            } else {
+              if (rb.owner !== AddressZero) seen.hiddenBeforeExpiry++;
+              expect([...bb].map(String), at).to.deep.eq([AddressZero, '0', '0', 'false', '0', '0']);
+              expect(await buckets.remainingBalance(b.id), at).to.eq(0);
+              if (swept) expect(rb.owner, at).to.eq(AddressZero);
+            }
+          }
+        };
+
         const r = rng(seed * 7919);
-        const ids: { id: string; depth: number }[] = [];
+        const ids: { id: string; depth: number; nb: BigNumber }[] = [];
         const newPrice = () => 22000 + r(20000);
         let price = newPrice();
         await both((c) => c.setPrice(price, opts));
@@ -191,12 +235,14 @@ describe('PostageStamp bucket accounting', function () {
             const depth = 17 + r(3);
             const perChunk = price * blocks();
             await both((c) => c.createBatch(me, perChunk, depth, 16, nonce, false, opts));
-            ids.push({ id: keccak256(defaultAbiCoder.encode(['address', 'bytes32'], [me, nonce])), depth });
+            const id = keccak256(defaultAbiCoder.encode(['address', 'bytes32'], [me, nonce]));
+            ids.push({ id, depth, nb: await buckets.batchNormalisedBalance(id) });
           } else if (op < 6) {
             const b = ids[r(ids.length)];
             if ((await buckets.remainingBalance(b.id)).gt(price)) {
               const amount = price * blocks();
               await both((c) => c.topUp(b.id, amount, opts));
+              b.nb = await buckets.batchNormalisedBalance(b.id);
             }
           } else if (op < 7) {
             const b = ids[r(ids.length)];
@@ -204,6 +250,7 @@ describe('PostageStamp bucket accounting', function () {
             if (b.depth < 22 && rem.gt(price * (minimumValidity * 2 + 4))) {
               await both((c) => c.increaseDepth(b.id, b.depth + 1, opts));
               b.depth += 1;
+              b.nb = await buckets.batchNormalisedBalance(b.id);
             }
           } else if (op < 8) {
             price = newPrice();
@@ -211,9 +258,26 @@ describe('PostageStamp bucket accounting', function () {
           } else {
             await mine(1 + r(minimumValidity > 0 ? 400 : 60));
           }
+          await views(step, false);
 
           if (step % 8 === 7) {
             const p = await pots();
+            await views(step, true);
+            expect(await buckets.lastExpiryBalance()).to.eq(await reference.lastExpiryBalance());
+            expect(await buckets.expiredBatchesExist()).to.eq(false);
+            expect(await reference.expiredBatchesExist()).to.eq(false);
+            // validChunkCount: master counts the live batches. PostageStamp also counts the expired batches
+            // of the current bucket, until the bucket ends.
+            // The outpayment at the expiry above.
+            const o = await buckets.lastExpiryBalance();
+            const current = o.div(BUCKET);
+            let expiredInCurrent = BigNumber.from(0);
+            for (const b of ids) {
+              if (b.nb.lte(o) && b.nb.div(BUCKET).eq(current))
+                expiredInCurrent = expiredInCurrent.add(BigNumber.from(2).pow(b.depth));
+            }
+            expect(await buckets.validChunkCount(), `step ${step}`).to.eq(p.live.add(expiredInCurrent));
+            if (expiredInCurrent.gt(0)) seen.expiredInCurrentBucket++;
             // Never more than the reference, and behind by less than one bucket for each chunk in the
             // current bucket.
             expect(p.buckets.lte(p.reference), `step ${step}: buckets ${p.buckets} > reference ${p.reference}`).to.eq(
@@ -226,6 +290,10 @@ describe('PostageStamp bucket accounting', function () {
           }
         }
         expect(checks).to.eq(12);
+        // The histories reach each case of the view checks.
+        expect(seen.alive).to.be.gt(0);
+        expect(seen.hiddenBeforeExpiry).to.be.gt(0);
+        expiredInCurrentBucketChecks += seen.expiredInCurrentBucket;
 
         // Both contracts got the same payments, so the operations did the same on both.
         const paidIn = await token.balanceOf(buckets.address);
