@@ -279,6 +279,9 @@ library HitchensOrderStatisticsTreeLib {
         bytes32 last = nValue.keys[nValue.keys.length - uint(1)];
         nValue.keys[rowToDelete] = last;
         nValue.keyMap[last] = rowToDelete;
+        // Clear the removed key's index. A stale index can point past the end of
+        // `keys` and make a later `keyExists`/`insert` for this key revert.
+        delete nValue.keyMap[key];
         nValue.keys.pop();
 
         uint probe;
@@ -332,6 +335,10 @@ library HitchensOrderStatisticsTreeLib {
 
             fixCountRecurse(self, cursorParent);
             delete self.nodes[cursor];
+        } else {
+            // The node stays in the tree with one key less, so the cached
+            // subtree counts of all its ancestors drop by one.
+            fixCountRecurse(self, nValue.parent);
         }
     }
 
