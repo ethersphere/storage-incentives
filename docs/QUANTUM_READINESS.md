@@ -14,13 +14,13 @@ The scope is the contracts that `master` deploys on Gnosis Chain:
 
 The hash function is safe. The signatures are not safe.
 
-| Primitive | Where | Status | Change needed |
-|---|---|---|---|
-| keccak256 | All contracts | Safe | No |
-| ECDSA signatures of postage stamps | `Redistribution.stampFunction` | Fails | Yes, with a Swarm protocol change |
-| ECDSA signatures of single-owner chunks | `Redistribution.socFunction` | Fails | Yes, with a Swarm protocol change |
-| ECDSA keys of Ethereum accounts (`msg.sender`, roles) | All contracts | Fails | Yes, but the chain must change first |
-| `block.prevrandao` | `Redistribution` | Fails | No contract change; the chain must change |
+| Primitive                                             | Where                          | Status | Change needed                             |
+| ----------------------------------------------------- | ------------------------------ | ------ | ----------------------------------------- |
+| keccak256                                             | All contracts                  | Safe   | No                                        |
+| ECDSA signatures of postage stamps                    | `Redistribution.stampFunction` | Fails  | Yes, with a Swarm protocol change         |
+| ECDSA signatures of single-owner chunks               | `Redistribution.socFunction`   | Fails  | Yes, with a Swarm protocol change         |
+| ECDSA keys of Ethereum accounts (`msg.sender`, roles) | All contracts                  | Fails  | Yes, but the chain must change first      |
+| `block.prevrandao`                                    | `Redistribution`               | Fails  | No contract change; the chain must change |
 
 All failures come from elliptic-curve cryptography. The contracts do not use a hash in a way that a quantum computer breaks.
 
@@ -54,19 +54,19 @@ All failures come from elliptic-curve cryptography. The contracts do not use a h
 
 All uses of keccak256 keep the full 256-bit output for security checks. With Grover, each use keeps about 128 bits of security.
 
-| Use | Location | Property that the use needs |
-|---|---|---|
-| BMT inclusion proofs | `src/Util/ChunkProof.sol:74`, `:83`, `:85` | Second preimage |
-| Transformed BMT proofs (BMT with a round key) | `src/Util/TransformedChunkProof.sol:82`, `:92`, `:94` | Second preimage |
-| Single-owner chunk address | `src/Redistribution.sol:1121` | Second preimage |
-| Transformed address of a single-owner chunk in the sample | `src/Redistribution.sol:629` | Second preimage |
-| Message hash of stamps and single-owner chunks | `src/Util/Signatures.sol:14`, `:36`, `:74` | Collision |
-| Commit hash (`wrapCommit`) | `src/Redistribution.sol:898` | Preimage (the commit hides a 256-bit nonce) |
-| Seed update and seed for skipped rounds | `src/Redistribution.sol:675`, `:717`, `:733` | Preimage |
-| Truth and winner selection | `src/Redistribution.sol:540`, `:954`, `:1019` | Preimage |
-| Batch ID | `src/PostageStamp.sol:205` | Collision |
-| Overlay address | `src/Staking.sol:124` | Collision |
-| Role IDs | `PostageStamp`, `PriceOracle`, `Staking` constants | None (fixed labels) |
+| Use                                                       | Location                                              | Property that the use needs                 |
+| --------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------- |
+| BMT inclusion proofs                                      | `src/Util/ChunkProof.sol:74`, `:83`, `:85`            | Second preimage                             |
+| Transformed BMT proofs (BMT with a round key)             | `src/Util/TransformedChunkProof.sol:82`, `:92`, `:94` | Second preimage                             |
+| Single-owner chunk address                                | `src/Redistribution.sol:1121`                         | Second preimage                             |
+| Transformed address of a single-owner chunk in the sample | `src/Redistribution.sol:629`                          | Second preimage                             |
+| Message hash of stamps and single-owner chunks            | `src/Util/Signatures.sol:14`, `:36`, `:74`            | Collision                                   |
+| Commit hash (`wrapCommit`)                                | `src/Redistribution.sol:898`                          | Preimage (the commit hides a 256-bit nonce) |
+| Seed update and seed for skipped rounds                   | `src/Redistribution.sol:675`, `:717`, `:733`          | Preimage                                    |
+| Truth and winner selection                                | `src/Redistribution.sol:540`, `:954`, `:1019`         | Preimage                                    |
+| Batch ID                                                  | `src/PostageStamp.sol:205`                            | Collision                                   |
+| Overlay address                                           | `src/Staking.sol:124`                                 | Collision                                   |
+| Role IDs                                                  | `PostageStamp`, `PriceOracle`, `Staking` constants    | None (fixed labels)                         |
 
 ### 4.2 Short values that are safe
 
@@ -122,13 +122,13 @@ Post-quantum signatures are large. ML-DSA signatures are about 2.4 KB. SPHINCS+ 
 
 **Result.**
 
-| Account | What the attacker gets |
-|---|---|
-| Admin (`DEFAULT_ADMIN_ROLE`) of each contract | All admin functions: roles, pause, parameters, `sampleMaxValue`, freeze parameters |
-| `PRICE_UPDATER_ROLE` | The storage price (`PriceOracle.setPrice`) |
-| `REDISTRIBUTOR_ROLE`, `PRICE_ORACLE_ROLE` | The pot (`PostageStamp.withdraw`), stake freezes, and the price in `PostageStamp` |
-| Node owner | `withdrawFromStake` (the surplus stake), `migrateStake` when paused, a new overlay, and the commits and claims of the node |
-| Batch owner | `topUp`, `increaseDepth`, and the stamps of the batch (section 5.1) |
+| Account                                       | What the attacker gets                                                                                                     |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Admin (`DEFAULT_ADMIN_ROLE`) of each contract | All admin functions: roles, pause, parameters, `sampleMaxValue`, freeze parameters                                         |
+| `PRICE_UPDATER_ROLE`                          | The storage price (`PriceOracle.setPrice`)                                                                                 |
+| `REDISTRIBUTOR_ROLE`, `PRICE_ORACLE_ROLE`     | The pot (`PostageStamp.withdraw`), stake freezes, and the price in `PostageStamp`                                          |
+| Node owner                                    | `withdrawFromStake` (the surplus stake), `migrateStake` when paused, a new overlay, and the commits and claims of the node |
+| Batch owner                                   | `topUp`, `increaseDepth`, and the stamps of the batch (section 5.1)                                                        |
 
 **What must change.** The fix is at the chain level, in Gnosis Chain and Ethereum. The contracts can prepare now:
 
