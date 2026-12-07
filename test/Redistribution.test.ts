@@ -179,7 +179,6 @@ const errors = {
   reveal: {
     noCommits: 'NoCommitsReceived()',
     doNotMatch: 'NoMatchingCommit()',
-    outOfDepth: 'OutOfDepth()',
     outOfDepthReveal: 'OutOfDepthReveal()',
     notInReveal: 'NotRevealPhase()',
   },
@@ -187,7 +186,7 @@ const errors = {
     noReveals: 'NoReveals()',
     alreadyClaimed: 'AlreadyClaimed()',
     randomCheckFailed: 'RandomElementCheckFailed()',
-    outOfDepth: 'OutOfDepth()',
+    outOfDepth: 'OutOfDepthClaim',
     reserveCheckFailed: 'ReserveCheckFailed()',
     indexOutsideSet: 'IndexOutsideSet()',
     batchDoesNotExist: 'BatchDoesNotExist()',
@@ -578,6 +577,31 @@ describe('Redistribution', function () {
         expect((await r_node_2.currentReveals(0)).overlay).to.be.eq(overlay_2);
         expect((await r_node_2.currentReveals(0)).owner).to.be.eq(node_2);
         expect((await r_node_2.currentReveals(0)).stake).to.be.eq(effectiveStakeAmount_2);
+        expect((await r_node_2.currentReveals(0)).depth).to.be.eq(parseInt(depth_2));
+      });
+
+      it('should accept a reveal when the stored winner depth is high', async function () {
+        const r_node_2 = await ethers.getContract('Redistribution', node_2);
+
+        // `winner` starts at slot 10; slot 11 packs owner (bytes 0..19) and depth (byte 20).
+        const storedWinnerDepth = 200;
+        await ethers.provider.send('hardhat_setStorageAt', [
+          redistribution.address,
+          ethers.utils.hexValue(11),
+          ethers.utils.hexZeroPad(BigNumber.from(storedWinnerDepth).shl(160).toHexString(), 32),
+        ]);
+        expect((await redistribution.winner()).depth).to.be.eq(storedWinnerDepth);
+
+        await mineToNode(redistribution, 2);
+        expect(await redistribution.currentPhaseCommit()).to.be.true;
+
+        const currentRound = await r_node_2.currentRound();
+        const obfuscatedHash = encodeAndHash(overlay_2, depth_2, hash_2, reveal_nonce_2);
+        await r_node_2.commit(obfuscatedHash, currentRound);
+
+        await mineNBlocks(phaseLength);
+
+        await expect(r_node_2.reveal(depth_2, hash_2, reveal_nonce_2)).to.emit(redistribution, 'Revealed');
         expect((await r_node_2.currentReveals(0)).depth).to.be.eq(parseInt(depth_2));
       });
 
