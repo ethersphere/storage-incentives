@@ -47,3 +47,16 @@ crytic-export/
 
 # Cursor
 .cursor/rules/audit-code.mdc
+
+# Local ZK/SNARK prover outputs. Source stays on the settlement branches.
+prover/data/
+prover/target/
+prover/**/target/
+prover/**/target-dev/
+prover/snark/snarkd
+prover/snark/keys*/
+
+# Local settlement deploy artifacts
+deployments/snarklocal/
+deployments/zklocal/
+
