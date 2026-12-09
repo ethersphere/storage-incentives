@@ -1,3 +1,9 @@
+# Generates Go constants (go-storage-incentives-abi) and, for rc tags, a .env file with
+# the contract bytecodes (docker-setup-contracts) from the deployed JSON of the tagged commit.
+#
+# Release tags can only be created by the "Cut release" workflow after a second person
+# approves it. The push token (GHA_PAT_BASIC) lives in the release-ci environment, which
+# only runs for v* tags, so no branch workflow can read it.
 name: Codegen
 
 on:
@@ -6,101 +12,113 @@ on:
       - '**'
     tags:
       - 'v*.*.*'
+
+permissions: {}
+
+concurrency:
+  group: codegen
+  cancel-in-progress: false
+
 env:
-  CODEGEN_ARTIFACTS: 'codegen_artifacts'
-  GO_CODEGEN_REPOSITORY: 'ethersphere/go-storage-incentives-abi'
-  ENV_CODEGEN_REPOSITORY: 'ethersphere/docker-setup-contracts'
+  TAG: ${{ github.ref_name }}
+  CODEGEN_ARTIFACTS: codegen_artifacts
+  GO_CODEGEN_REPOSITORY: ethersphere/go-storage-incentives-abi
+  ENV_CODEGEN_REPOSITORY: ethersphere/docker-setup-contracts
+
 jobs:
   generate-go:
     runs-on: ubuntu-latest
+    environment: release-ci
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-    - uses: actions/checkout@v2
-      with:
-        persist-credentials: false
-        fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.GO_CODEGEN_REPOSITORY }}
+          path: ${{ env.CODEGEN_ARTIFACTS }}
+          persist-credentials: false
+          fetch-depth: 0
+          ref: master
 
-    - name: Get tag
-      id: tag
-      uses: dawidd6/action-get-tag@v1
+      - name: Generate files
+        run: |
+          mkdir -p "${CODEGEN_ARTIFACTS}/abi"
+          ./codegen/generate_src.sh "${TAG}" go "${CODEGEN_ARTIFACTS}/abi"
+          # One file per tag: abi_main/ for mainnet tags, abi_test/ for rc (testnet) tags.
+          ./codegen/generate_src.sh "${TAG}" go-tag "${CODEGEN_ARTIFACTS}"
 
-    - uses: actions/checkout@v2
-      with:
-        repository: ${{env.GO_CODEGEN_REPOSITORY}}
-        path: ${{env.CODEGEN_ARTIFACTS}}
-        persist-credentials: false
-        fetch-depth: 0
-        ref: master
+      - name: Commit files
+        working-directory: ${{ env.CODEGEN_ARTIFACTS }}
+        run: |
+          git config --local user.email "bee-worker@ethswarm.org"
+          git config --local user.name "bee-worker"
+          git add .
+          git commit -m "generate code for smart contracts ${TAG}"
+          git tag "${TAG}"
+          git show --stat HEAD
 
-    - name: Generate files
-      run: |
-        readonly TARGET_DIR=${{env.CODEGEN_ARTIFACTS}}/abi
-        mkdir -p "${TARGET_DIR}"
-        ./codegen/generate_src.sh "${{steps.tag.outputs.tag}}" "go" "${TARGET_DIR}"
-        # One file per tag: abi_main/ for mainnet tags, abi_test/ for rc (testnet) tags.
-        ./codegen/generate_src.sh "${{steps.tag.outputs.tag}}" "go-tag" "${{env.CODEGEN_ARTIFACTS}}"
-
-    - name: Commit files
-      run: |
-        cd ${{env.CODEGEN_ARTIFACTS}}
-        git config --local user.email "bee-worker@ethswarm.org"
-        git config --local user.name "bee-worker"
-        git add .
-        git commit -m "generate code for smart contracts ${{steps.tag.outputs.tag}}"
-        git tag "${{steps.tag.outputs.tag}}"
-        git log --patch --max-count 1
-
-    - name: Push changes
-      uses: ad-m/github-push-action@master
-      with:
-        repository: ${{env.GO_CODEGEN_REPOSITORY}}
-        directory: ${{env.CODEGEN_ARTIFACTS}}
-        github_token: ${{secrets.GHA_PAT_BASIC}}
-        branch: master
-        tags: true
+      - name: Push changes
+        working-directory: ${{ env.CODEGEN_ARTIFACTS }}
+        env:
+          PUSH_TOKEN: ${{ secrets.GHA_PAT_BASIC }}
+        run: |
+          [ -n "${PUSH_TOKEN}" ] || { echo "::error::GHA_PAT_BASIC is not available in the release-ci environment"; exit 1; }
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          # --atomic: the commit and the tag are pushed together or not at all.
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+            push --atomic origin HEAD:master "refs/tags/${TAG}"
 
   generate-env:
-    if: contains(github.event.ref, '-rc')
+    if: contains(github.ref_name, '-rc')
     runs-on: ubuntu-latest
+    environment: release-ci
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-    - uses: actions/checkout@v2
-      with:
-        persist-credentials: false
-        fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.ENV_CODEGEN_REPOSITORY }}
+          path: ${{ env.CODEGEN_ARTIFACTS }}
+          persist-credentials: false
+          fetch-depth: 0
+          ref: master
 
-    - name: Get tag
-      id: tag
-      uses: dawidd6/action-get-tag@v1
+      - name: Generate files
+        run: ./codegen/generate_src.sh "${TAG}" env "${CODEGEN_ARTIFACTS}"
 
-    - uses: actions/checkout@v2
-      with:
-        repository: ${{env.ENV_CODEGEN_REPOSITORY}}
-        path: ${{env.CODEGEN_ARTIFACTS}}
-        persist-credentials: false
-        fetch-depth: 0
-        ref: master
+      - name: Commit files
+        id: commit
+        working-directory: ${{ env.CODEGEN_ARTIFACTS }}
+        run: |
+          git config --local user.email "bee-worker@ethswarm.org"
+          git config --local user.name "bee-worker"
+          git add .
+          if git diff --cached --quiet; then
+            echo "Bytecodes did not change, nothing to push."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          git commit -m "generate code for smart contracts ${TAG}"
+          git show --stat HEAD
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
 
-    - name: Generate files
-      run: |
-        readonly TARGET_DIR=${{env.CODEGEN_ARTIFACTS}}
-        mkdir -p "${TARGET_DIR}"
-        ./codegen/generate_src.sh "${{steps.tag.outputs.tag}}" "env" "${TARGET_DIR}"
-
-    - name: Commit files
-      run: |
-        cd ${{env.CODEGEN_ARTIFACTS}}
-        git config --local user.email "bee-worker@ethswarm.org"
-        git config --local user.name "bee-worker"
-        git add .
-        git commit -m "generate code for smart contracts ${{steps.tag.outputs.tag}}"
-        git log --patch --max-count 1
-
-    - name: Push changes
-      uses: ad-m/github-push-action@master
-      with:
-        repository: ${{env.ENV_CODEGEN_REPOSITORY}}
-        directory: ${{env.CODEGEN_ARTIFACTS}}
-        github_token: ${{secrets.GHA_PAT_BASIC}}
-        branch: master
-        tags: true
+      - name: Push changes
+        if: steps.commit.outputs.changed == 'true'
+        working-directory: ${{ env.CODEGEN_ARTIFACTS }}
+        env:
+          PUSH_TOKEN: ${{ secrets.GHA_PAT_BASIC }}
+        run: |
+          [ -n "${PUSH_TOKEN}" ] || { echo "::error::GHA_PAT_BASIC is not available in the release-ci environment"; exit 1; }
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+            push origin HEAD:master
