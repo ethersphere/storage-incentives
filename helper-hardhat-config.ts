@@ -14,17 +14,17 @@ export const networkConfig: networkConfigInfo = {
   testnetlight: {
     blockConfirmations: 6,
     swarmNetworkId: 5,
-    multisig: '0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe',
+    multisig: '0x265ea98Df7E5B4BE66584E352B069AD9F91d8966',
   },
   testnet: {
     blockConfirmations: 6,
     swarmNetworkId: 10,
-    multisig: '0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe',
+    multisig: '0x265ea98Df7E5B4BE66584E352B069AD9F91d8966',
   },
   tenderly: {
     blockConfirmations: 1,
     swarmNetworkId: 1,
-    multisig: '0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe',
+    multisig: '0x265ea98Df7E5B4BE66584E352B069AD9F91d8966',
   },
   mainnet: {
     blockConfirmations: 6,

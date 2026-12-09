@@ -39,7 +39,7 @@ The contracts must be deployed in this specific order due to dependencies:
 - **Swarm Network ID**: 10
 - **Block Confirmations**: 6
 - **Token**: Uses TestToken with minting
-- **Multisig**: `0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe`
+- **Multisig**: `0x265ea98Df7E5B4BE66584E352B069AD9F91d8966`
 
 ### Testnet Light
 
@@ -47,7 +47,7 @@ The contracts must be deployed in this specific order due to dependencies:
 - **Swarm Network ID**: 5
 - **Block Confirmations**: 6
 - **Token**: Uses TestToken
-- **Multisig**: `0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe`
+- **Multisig**: `0x265ea98Df7E5B4BE66584E352B069AD9F91d8966`
 
 ### Tenderly
 
@@ -233,7 +233,7 @@ export const networkConfig: networkConfigInfo = {
   testnet: {
     blockConfirmations: 6,
     swarmNetworkId: 10,
-    multisig: '0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe',
+    multisig: '0x265ea98Df7E5B4BE66584E352B069AD9F91d8966',
   },
   // ... other networks
 };

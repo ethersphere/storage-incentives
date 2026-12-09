@@ -22,7 +22,7 @@ The status task performs the following checks for each deployed contract:
 
 1. **Contract Status**: Whether the contract is paused or active
 2. **Admin Roles**: Checks if the following addresses have admin roles:
-   - Test Deployer: `0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe`
+   - Test Deployer: `0x265ea98Df7E5B4BE66584E352B069AD9F91d8966`
    - Main Deployer: `0x647942035bb69C8e4d7EB17C8313EBC50b0bABFA`
    - Multisig: `0xD5C070FEb5EA883063c183eDFF10BA6836cf9816`
 
@@ -51,7 +51,7 @@ The task provides a clear visual output with:
 🟢 postageStamp (0x45a1502382541Cd610CC9068e88727426b696293)
    Status: ACTIVE
    Admin Roles:
-     ❌ Test Deployer: 0xb1C7F17Ed88189Abf269Bf68A3B2Ed83C5276aAe
+     ❌ Test Deployer: 0x265ea98Df7E5B4BE66584E352B069AD9F91d8966
      ✅ Main Deployer: 0x647942035bb69C8e4d7EB17C8313EBC50b0bABFA
      ✅ Multisig: 0xD5C070FEb5EA883063c183eDFF10BA6836cf9816
    Role Assignments:
