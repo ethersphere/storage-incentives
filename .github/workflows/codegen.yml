@@ -37,6 +37,8 @@ jobs:
         readonly TARGET_DIR=${{env.CODEGEN_ARTIFACTS}}/abi
         mkdir -p "${TARGET_DIR}"
         ./codegen/generate_src.sh "${{steps.tag.outputs.tag}}" "go" "${TARGET_DIR}"
+        # One file per tag: abi_main/ for mainnet tags, abi_test/ for rc (testnet) tags.
+        ./codegen/generate_src.sh "${{steps.tag.outputs.tag}}" "go-tag" "${{env.CODEGEN_ARTIFACTS}}"
 
     - name: Commit files
       run: |
