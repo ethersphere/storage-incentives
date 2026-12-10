@@ -2,8 +2,9 @@
 # the contract bytecodes (docker-setup-contracts) from the deployed JSON of the tagged commit.
 #
 # Release tags can only be created by the "Cut release" workflow after a second person
-# approves it. The push token (GHA_PAT_BASIC) lives in the release-ci environment, which
-# only runs for v* tags, so no branch workflow can read it.
+# approves it.
+# The push token is a short-lived bee-releaser app token, minted from the app key in the
+# release-ci environment, which only runs for v* tags, so no branch workflow can read it.
 name: Codegen
 
 on:
@@ -61,12 +62,22 @@ jobs:
           git tag "${TAG}"
           git show --stat HEAD
 
+      - name: Mint push token
+        id: push-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          owner: ethersphere
+          repositories: go-storage-incentives-abi
+          permission-contents: write
+
       - name: Push changes
         working-directory: ${{ env.CODEGEN_ARTIFACTS }}
         env:
-          PUSH_TOKEN: ${{ secrets.GHA_PAT_BASIC }}
+          PUSH_TOKEN: ${{ steps.push-token.outputs.token }}
         run: |
-          [ -n "${PUSH_TOKEN}" ] || { echo "::error::GHA_PAT_BASIC is not available in the release-ci environment"; exit 1; }
+          [ -n "${PUSH_TOKEN}" ] || { echo "::error::could not mint a bee-releaser token (RELEASE_APP_ID / RELEASE_APP_KEY in release-ci)"; exit 1; }
           auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
           echo "::add-mask::${auth}"
           # --atomic: the commit and the tag are pushed together or not at all.
@@ -111,13 +122,24 @@ jobs:
           git show --stat HEAD
           echo "changed=true" >> "${GITHUB_OUTPUT}"
 
+      - name: Mint push token
+        id: push-token
+        if: steps.commit.outputs.changed == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          owner: ethersphere
+          repositories: docker-setup-contracts
+          permission-contents: write
+
       - name: Push changes
         if: steps.commit.outputs.changed == 'true'
         working-directory: ${{ env.CODEGEN_ARTIFACTS }}
         env:
-          PUSH_TOKEN: ${{ secrets.GHA_PAT_BASIC }}
+          PUSH_TOKEN: ${{ steps.push-token.outputs.token }}
         run: |
-          [ -n "${PUSH_TOKEN}" ] || { echo "::error::GHA_PAT_BASIC is not available in the release-ci environment"; exit 1; }
+          [ -n "${PUSH_TOKEN}" ] || { echo "::error::could not mint a bee-releaser token (RELEASE_APP_ID / RELEASE_APP_KEY in release-ci)"; exit 1; }
           auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
           echo "::add-mask::${auth}"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
