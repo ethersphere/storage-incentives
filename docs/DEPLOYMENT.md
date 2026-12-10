@@ -211,13 +211,29 @@ See `testnet_deployed.json` for current addresses.
 
 ## Verification
 
-After deployment, verify contracts using Hardhat:
+Verification publishes the source code of a contract on the block explorer (Etherscan for Sepolia, Gnosisscan for mainnet). Then anyone can read the source code and compare it with the deployed bytecode.
 
-```bash
-npx hardhat verify --network mainnet \
-  <CONTRACT_ADDRESS> \
-  <CONSTRUCTOR_ARG1> <CONSTRUCTOR_ARG2> ...
-```
+The repository uses the Etherscan API V2. This API has one endpoint and one API key for all chains. A `chainid` parameter selects the chain.
+
+1. Get an API key from etherscan.io.
+2. Add the key to `.env` as `ETHERSCAN_API_KEY`. The same key works for testnet and mainnet.
+3. Verify all deployments of a network:
+
+   ```bash
+   npx hardhat verify-deployments --network testnet
+   ```
+
+4. To verify only some contracts, give their deployment names:
+
+   ```bash
+   npx hardhat verify-deployments --network mainnet --contracts Redistribution,PriceOracle
+   ```
+
+The task reads each deployment record in `deployments/<network>/`. It uses the same compiler input, compiler version, and constructor arguments as the deployment. It skips contracts that are already verified.
+
+The deploy step with the tag `verify` (`deploy/*/010_deploy_verify.ts`) calls the same code after a deployment, if `ETHERSCAN_API_KEY` is set.
+
+Do not use `npx hardhat verify`. The installed `@nomicfoundation/hardhat-verify` version (2.0.5) supports only the Etherscan API V1, and Etherscan stopped the V1 API.
 
 ## Network Configuration
 
@@ -395,7 +411,7 @@ Since contracts are NOT upgradeable, upgrades require:
 
 6. **Verify Contracts**
    ```bash
-   npx hardhat verify --network mainnet --all
+   npx hardhat verify-deployments --network mainnet
    ```
 
 7. **Check Status**
@@ -450,7 +466,7 @@ npx hardhat run scripts/cluster/changePrice.ts --network mainnet
 npx hardhat status --target mainnet
 
 # Verify contracts
-npx hardhat verify --network mainnet CONTRACT_ADDRESS ...
+npx hardhat verify-deployments --network mainnet
 
 # Get contract info
 npx hardhat contracts --target main
@@ -475,7 +491,7 @@ npx hardhat test
 npx hardhat deploy --network testnet
 
 # Verify on Etherscan
-npx hardhat verify --network testnet --all
+npx hardhat verify-deployments --network testnet
 ```
 
 ### Gas Estimation
