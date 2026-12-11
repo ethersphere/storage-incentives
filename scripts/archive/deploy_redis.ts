@@ -1,7 +1,6 @@
 import 'hardhat-deploy-ethers';
 import '@nomiclabs/hardhat-etherscan';
 import { ethers, network } from 'hardhat';
-import verify from '../../utils/verify';
 import hre from 'hardhat';
 import * as fs from 'fs';
 
@@ -136,10 +135,7 @@ async function main() {
 
   fs.writeFileSync(config.networkName + '_deployed.json', JSON.stringify(deployed, null, '\t'));
 
-  if ((process.env.MAINNET_ETHERSCAN_KEY || process.env.TESTNET_ETHERSCAN_KEY) && network.name != 'localhost') {
-    console.log('Verifying...');
-    await verify(redis.address, args);
-  }
+  // Etherscan verification moved to `npx hardhat verify-deployments`, which needs a hardhat-deploy record.
 }
 
 main()

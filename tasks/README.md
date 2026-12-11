@@ -213,6 +213,34 @@ npx hardhat copy \
 
 ---
 
+### Verify Deployments Task
+
+The `verify-deployments` task publishes the source code of deployed contracts on the block explorer of the network. It uses the Etherscan API V2, which has one API key for all chains.
+
+#### Usage
+
+```bash
+# Verify all testnet deployments
+npx hardhat verify-deployments --network testnet
+
+# Verify some mainnet deployments
+npx hardhat verify-deployments --network mainnet --contracts Redistribution,PriceOracle
+```
+
+#### Parameters
+
+- `--contracts`: Comma-separated deployment names. The default is all deployments in `deployments/<network>/`.
+
+#### What it does
+
+- Reads `ETHERSCAN_API_KEY` from `.env`
+- Reads the compiler input, compiler version, and constructor arguments from each deployment record
+- Skips contracts that are already verified
+- Sends the other contracts to Etherscan and waits for the result
+- Fails if a contract is not verified at the end
+
+---
+
 ## Available Tasks Summary
 
 - `status`: Check contract statuses and roles
@@ -221,3 +249,4 @@ npx hardhat copy \
 - `compare`: Compare bytecodes between deployments
 - `signatures`: Generate ABI signatures for errors and functions
 - `copy`: Use copyBatch function from PostageStamp contract 
+- `verify-deployments`: Verify deployments on Etherscan (API V2)

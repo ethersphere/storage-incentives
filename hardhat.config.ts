@@ -24,8 +24,8 @@ if (walletSecret === 'undefined') {
 }
 const accounts = walletSecret.length === 64 ? [walletSecret] : { mnemonic: walletSecret };
 
-const mainnetEtherscanKey = process.env.MAINNET_ETHERSCAN_KEY;
-const testnetEtherscanKey = process.env.TESTNET_ETHERSCAN_KEY;
+// Etherscan API V2: one Etherscan.io key for every chain.
+const etherscanApiKey = process.env.ETHERSCAN_API_KEY || '';
 
 // Config for hardhat.
 const config: HardhatUserConfig = {
@@ -188,18 +188,16 @@ const config: HardhatUserConfig = {
       deploy: ['deploy/main/'],
     },
   },
+  // Explorer links for the deploy scripts. Verification goes through `npx hardhat verify-deployments`
+  // (utils/verify.ts), because @nomicfoundation/hardhat-verify 2.0.5 only knows the retired V1 API.
   etherscan: {
-    apiKey: {
-      mainnet: mainnetEtherscanKey || '',
-      testnet: testnetEtherscanKey || '',
-      testnetlight: testnetEtherscanKey || '',
-    },
+    apiKey: etherscanApiKey,
     customChains: [
       {
         network: 'testnet',
         chainId: 11155111,
         urls: {
-          apiURL: 'https://api-sepolia.etherscan.io/api',
+          apiURL: 'https://api.etherscan.io/v2/api?chainid=11155111',
           browserURL: 'https://sepolia.etherscan.io/',
         },
       },
@@ -207,7 +205,7 @@ const config: HardhatUserConfig = {
         network: 'testnetlight',
         chainId: 11155111,
         urls: {
-          apiURL: 'https://api-sepolia.etherscan.io/api',
+          apiURL: 'https://api.etherscan.io/v2/api?chainid=11155111',
           browserURL: 'https://sepolia.etherscan.io/',
         },
       },
@@ -215,7 +213,7 @@ const config: HardhatUserConfig = {
         network: 'mainnet',
         chainId: 100,
         urls: {
-          apiURL: 'https://api.gnosisscan.io/api',
+          apiURL: 'https://api.etherscan.io/v2/api?chainid=100',
           browserURL: 'https://gnosisscan.io/',
         },
       },
