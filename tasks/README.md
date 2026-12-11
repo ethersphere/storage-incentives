@@ -215,7 +215,7 @@ npx hardhat copy \
 
 ### Verify Deployments Task
 
-The `verify-deployments` task publishes the source code of deployed contracts on the block explorer of the network. It uses the Etherscan API V2, which has one API key for all chains.
+The `verify-deployments` task publishes the source code of deployed contracts on the block explorer of the network. It uses the Etherscan API V2 and the Blockscout PRO API. Each API has one key for all chains. Mainnet (Gnosis Chain) uses Blockscout, because gnosisscan.io is a Blockscout explorer.
 
 #### Usage
 
@@ -233,10 +233,10 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 
 #### What it does
 
-- Reads `ETHERSCAN_API_KEY` from `.env`
+- Reads `ETHERSCAN_API_KEY` and `BLOCKSCOUT_API_KEY` from `.env`, and uses each explorer that has a key
 - Reads the compiler input, compiler version, and constructor arguments from each deployment record
-- Skips contracts that are already verified
-- Sends the other contracts to Etherscan and waits for the result
+- Skips contracts that are already fully verified
+- Sends the other contracts to the explorer and waits for the result
 - Fails if a contract is not verified at the end
 
 ---
@@ -249,4 +249,4 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 - `compare`: Compare bytecodes between deployments
 - `signatures`: Generate ABI signatures for errors and functions
 - `copy`: Use copyBatch function from PostageStamp contract 
-- `verify-deployments`: Verify deployments on Etherscan (API V2)
+- `verify-deployments`: Verify deployments on Etherscan (API V2) and Blockscout

@@ -1,10 +1,10 @@
 import { DeployFunction } from 'hardhat-deploy/types';
-import verify from '../../utils/verify';
+import verify, { hasExplorerKey } from '../../utils/verify';
 
-// Verifies the mainnet contracts on Gnosisscan through Etherscan API V2, from their deployment
-// records. Skipped when ETHERSCAN_API_KEY is not set. The BZZ token is not deployed from this repo.
+// Verifies the mainnet contracts on every explorer with an API key (Blockscout runs gnosisscan.io),
+// from their deployment records. Skipped when no explorer API key is set. The BZZ token is not deployed from this repo.
 const func: DeployFunction = async function (hre) {
-  if (hre.network.name !== 'mainnet' || !process.env.ETHERSCAN_API_KEY) return;
+  if (hre.network.name !== 'mainnet' || !hasExplorerKey()) return;
 
   for (const name of ['PostageStamp', 'PriceOracle', 'StakeRegistry', 'Redistribution']) {
     await verify(hre, name);
