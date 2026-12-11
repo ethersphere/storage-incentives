@@ -25,7 +25,7 @@ library Signatures {
         bytes32 messageHash = getPostageMessageHash(_chunkAddr, _postageId, _index, _timeStamp);
         bytes32 ethMessageHash = getEthSignedMessageHash(messageHash);
 
-        return recoverSigner(ethMessageHash, _signature) == _signer;
+        return verifySignature(ethMessageHash, _signature, _signer);
     }
 
     function getEthSignedMessageHash(bytes32 _messageHash) internal pure returns (bytes32) {
@@ -34,6 +34,21 @@ library Signatures {
         "\x19Ethereum Signed Message\n" + len(msg) + msg
         */
         return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", _messageHash));
+    }
+
+    /**
+     * @dev ecrecover returns address(0) for a signature that it cannot recover.
+     * A zero address must never count as a valid signer.
+     * High-s signatures stay valid on purpose: the bee client accepts them,
+     * and a chunk that bee accepts must stay provable in the claim.
+     */
+    function verifySignature(
+        bytes32 _ethSignedMessageHash,
+        bytes memory _signature,
+        address _signer
+    ) internal pure returns (bool) {
+        address recovered = recoverSigner(_ethSignedMessageHash, _signature);
+        return recovered != address(0) && recovered == _signer;
     }
 
     function recoverSigner(
@@ -83,6 +98,6 @@ library Signatures {
         bytes32 messageHash = getSocMessageHash(_identifier, _chunkAddr);
         bytes32 ethMessageHash = getEthSignedMessageHash(messageHash);
 
-        return recoverSigner(ethMessageHash, _signature) == _signer;
+        return verifySignature(ethMessageHash, _signature, _signer);
     }
 }
