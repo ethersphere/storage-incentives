@@ -1,18 +1,20 @@
 /**
- * Verify Deployments Task - verify hardhat-deploy deployments on Etherscan (API V2)
+ * Verify Deployments Task - verify hardhat-deploy deployments on Etherscan (API V2) and Blockscout
  *
  * Usage:
  *   npx hardhat verify-deployments --network testnet
  *   npx hardhat verify-deployments --network mainnet --contracts Redistribution,PriceOracle
  *
- * Needs ETHERSCAN_API_KEY in .env. One Etherscan.io key works for every chain.
- * Already verified contracts are skipped.
+ * Verifies on every explorer that has a key in .env: ETHERSCAN_API_KEY (one Etherscan.io key for
+ * every chain) and BLOCKSCOUT_API_KEY (one Blockscout PRO API key for every chain, from
+ * dev.blockscout.com). Mainnet (Gnosis) uses Blockscout (gnosisscan.io).
+ * Already fully verified contracts are skipped.
  */
 
 import { task } from 'hardhat/config';
 import verify from '../utils/verify';
 
-task('verify-deployments', 'Verify the deployments of the selected network on Etherscan (API V2)')
+task('verify-deployments', 'Verify the deployments of the selected network on Etherscan (API V2) and Blockscout')
   .addOptionalParam('contracts', 'Comma separated deployment names (default: all deployments of the network)')
   .setAction(async ({ contracts }: { contracts?: string }, hre) => {
     const names = contracts

@@ -3,54 +3,98 @@ import * as path from 'path';
 import { ethers } from 'ethers';
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 
-// Etherscan API V2: one endpoint and one API key for every chain, selected with `chainid`.
-// @nomicfoundation/hardhat-verify only speaks V2 from 2.0.14, which needs hardhat >= 2.24,
-// so this calls the API directly and verifies from the hardhat-deploy deployment record:
-// the exact solc input, compiler version and constructor arguments used at deploy time.
-export const ETHERSCAN_V2_API_URL = 'https://api.etherscan.io/v2/api';
+// Verifies contracts from their hardhat-deploy deployment record (the exact solc input, compiler
+// version and constructor arguments used at deploy time) on every explorer that has an API key:
+//
+// - Etherscan API V2: one endpoint and one key for every chain, selected with `chainid`.
+// - Blockscout PRO API: one endpoint and one key for every chain, selected with `chain_id`.
+//   gnosisscan.io is a Blockscout explorer, so this is the explorer for mainnet (Gnosis).
+//
+// Both speak the Etherscan-compatible `module=contract` API. @nomicfoundation/hardhat-verify only
+// speaks Etherscan V2 from 2.0.14, which needs hardhat >= 2.24, so this calls the APIs directly.
 
-type EtherscanResponse = { status: string; message: string; result: string };
+type ExplorerResponse = { status: string; message: string; result: unknown };
+
+interface Explorer {
+  name: string;
+  apiUrl: string;
+  chainParam: string;
+  keyEnv: string;
+  // Blockscout REST API base, used to tell full and partial matches apart.
+  restUrl?: string;
+}
+
+export const EXPLORERS: Explorer[] = [
+  { name: 'Etherscan', apiUrl: 'https://api.etherscan.io/v2/api', chainParam: 'chainid', keyEnv: 'ETHERSCAN_API_KEY' },
+  {
+    name: 'Blockscout',
+    apiUrl: 'https://api.blockscout.com/v2/api',
+    chainParam: 'chain_id',
+    keyEnv: 'BLOCKSCOUT_API_KEY',
+    restUrl: 'https://api.blockscout.com',
+  },
+];
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function etherscanGet(chainId: number, params: Record<string, string>): Promise<EtherscanResponse> {
-  const query = new URLSearchParams({ chainid: String(chainId), ...params });
-  const res = await fetch(`${ETHERSCAN_V2_API_URL}?${query}`);
-  return (await res.json()) as EtherscanResponse;
+async function readJson(res: Response, explorer: Explorer): Promise<ExplorerResponse> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as ExplorerResponse;
+  } catch {
+    throw new Error(`${explorer.name} returned HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
 }
 
-async function isVerified(chainId: number, apiKey: string, address: string): Promise<boolean> {
-  const res = await etherscanGet(chainId, { module: 'contract', action: 'getsourcecode', address, apikey: apiKey });
-  const info = Array.isArray(res.result) ? res.result[0] : undefined;
-  return Boolean(info && info.SourceCode);
+async function explorerGet(
+  explorer: Explorer,
+  chainId: number,
+  apiKey: string,
+  params: Record<string, string>
+): Promise<ExplorerResponse> {
+  const query = new URLSearchParams({ [explorer.chainParam]: String(chainId), ...params, apikey: apiKey });
+  return readJson(await fetch(`${explorer.apiUrl}?${query}`), explorer);
 }
 
-/**
- * Verifies one hardhat-deploy deployment (by name, e.g. 'Redistribution') on the Etherscan
- * explorer of the current network. Does nothing if ETHERSCAN_API_KEY is not set or the
- * contract is already verified.
- */
-const verify = async (hre: HardhatRuntimeEnvironment, name: string): Promise<boolean> => {
-  const apiKey = process.env.ETHERSCAN_API_KEY;
-  if (!apiKey) {
-    console.log('ETHERSCAN_API_KEY is not set, skipping verification');
-    return false;
+// 'full' | 'partial' | 'none'. A partial match means the bytecode matches but the metadata hash
+// at its end does not. Blockscout's Etherscan-compatible getsourcecode does not show partial
+// matches, so for Blockscout this reads its REST API. Partial matches are sent again, so they
+// can become a full match.
+async function verificationState(
+  explorer: Explorer,
+  chainId: number,
+  apiKey: string,
+  address: string
+): Promise<'full' | 'partial' | 'none'> {
+  if (explorer.restUrl) {
+    const url = `${explorer.restUrl}/${chainId}/api/v2/smart-contracts/${address}?apikey=${apiKey}`;
+    const info = (await readJson(await fetch(url), explorer)) as unknown as Record<string, unknown>;
+    if (!info.is_verified) return 'none';
+    return info.is_fully_verified ? 'full' : 'partial';
   }
-  const chainId = hre.network.config.chainId;
-  if (!chainId) {
-    console.log(`Network ${hre.network.name} has no chainId in hardhat.config.ts, skipping verification`);
-    return false;
-  }
+  const res = await explorerGet(explorer, chainId, apiKey, { module: 'contract', action: 'getsourcecode', address });
+  const info = Array.isArray(res.result) ? (res.result[0] as Record<string, unknown>) : undefined;
+  return info && info.SourceCode ? 'full' : 'none';
+}
 
+async function verifyOn(
+  explorer: Explorer,
+  hre: HardhatRuntimeEnvironment,
+  name: string,
+  chainId: number,
+  apiKey: string
+): Promise<boolean> {
   const deployment = await hre.deployments.get(name);
   const { address } = deployment;
+  const label = `${name} (${address}) on ${explorer.name}`;
   if (!deployment.metadata || !deployment.solcInputHash) {
-    console.log(`${name}: deployment has no compiler metadata (not deployed from this repo), skipping`);
+    console.log(`${label}: deployment has no compiler metadata (not deployed from this repo), skipping`);
     return false;
   }
 
-  if (await isVerified(chainId, apiKey, address)) {
-    console.log(`${name} (${address}): already verified`);
+  const state = await verificationState(explorer, chainId, apiKey, address);
+  if (state === 'full') {
+    console.log(`${label}: already verified`);
     return true;
   }
 
@@ -70,7 +114,6 @@ const verify = async (hre: HardhatRuntimeEnvironment, name: string): Promise<boo
     : '';
 
   const body = new URLSearchParams({
-    apikey: apiKey,
     module: 'contract',
     action: 'verifysourcecode',
     contractaddress: address,
@@ -78,35 +121,68 @@ const verify = async (hre: HardhatRuntimeEnvironment, name: string): Promise<boo
     codeformat: 'solidity-standard-json-input',
     contractname: `${sourceName}:${contractName}`,
     compilerversion: `v${metadata.compiler.version}`,
-    // Etherscan's parameter name has this spelling.
+    // Etherscan's parameter name has this spelling; Blockscout accepts both.
     constructorArguements: constructorArgs,
+    constructorArguments: constructorArgs,
   });
-  const submitRes = await fetch(`${ETHERSCAN_V2_API_URL}?chainid=${chainId}`, { method: 'POST', body });
-  const submit = (await submitRes.json()) as EtherscanResponse;
+  const query = new URLSearchParams({ [explorer.chainParam]: String(chainId), apikey: apiKey });
+  const submit = await readJson(await fetch(`${explorer.apiUrl}?${query}`, { method: 'POST', body }), explorer);
+  const submitResult = String(submit.result);
   if (submit.status !== '1') {
-    if (/already verified/i.test(submit.result)) {
-      console.log(`${name} (${address}): already verified`);
+    if (/already verified/i.test(submitResult)) {
+      console.log(`${label}: already verified${state === 'partial' ? ' (partial match)' : ''}`);
       return true;
     }
-    console.log(`${name} (${address}): submission failed: ${submit.result}`);
+    console.log(`${label}: submission failed: ${submitResult}`);
     return false;
   }
 
   for (let i = 0; i < 30; i++) {
     await sleep(5000);
-    const status = await etherscanGet(chainId, {
+    const status = await explorerGet(explorer, chainId, apiKey, {
       module: 'contract',
       action: 'checkverifystatus',
-      guid: submit.result,
-      apikey: apiKey,
+      guid: submitResult,
     });
-    if (/pending/i.test(status.result)) continue;
-    const ok = status.status === '1' || /already verified/i.test(status.result);
-    console.log(`${name} (${address}): ${status.result}`);
+    const result = String(status.result);
+    if (/pending/i.test(result)) continue;
+    const ok = status.status === '1' || /already verified/i.test(result);
+    console.log(`${label}: ${result}`);
     return ok;
   }
-  console.log(`${name} (${address}): still pending after 150s, check the explorer later`);
+  console.log(`${label}: still pending after 150s, check the explorer later`);
   return false;
+}
+
+/**
+ * Verifies one hardhat-deploy deployment (by name, e.g. 'Redistribution') on every explorer that
+ * has an API key in .env (ETHERSCAN_API_KEY, BLOCKSCOUT_API_KEY). Contracts that are already
+ * fully verified are skipped. Returns false if no explorer has a key or one explorer failed.
+ */
+const verify = async (hre: HardhatRuntimeEnvironment, name: string): Promise<boolean> => {
+  const chainId = hre.network.config.chainId;
+  if (!chainId) {
+    console.log(`Network ${hre.network.name} has no chainId in hardhat.config.ts, skipping verification`);
+    return false;
+  }
+  const explorers = EXPLORERS.filter((explorer) => process.env[explorer.keyEnv]);
+  if (explorers.length === 0) {
+    console.log(`No explorer API key set (${EXPLORERS.map((e) => e.keyEnv).join(', ')}), skipping verification`);
+    return false;
+  }
+
+  let ok = true;
+  for (const explorer of explorers) {
+    try {
+      if (!(await verifyOn(explorer, hre, name, chainId, process.env[explorer.keyEnv] as string))) ok = false;
+    } catch (e) {
+      console.log(`${name} on ${explorer.name}: ${e instanceof Error ? e.message : e}`);
+      ok = false;
+    }
+  }
+  return ok;
 };
+
+export const hasExplorerKey = (): boolean => EXPLORERS.some((explorer) => process.env[explorer.keyEnv]);
 
 export default verify;

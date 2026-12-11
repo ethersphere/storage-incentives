@@ -211,12 +211,19 @@ See `testnet_deployed.json` for current addresses.
 
 ## Verification
 
-Verification publishes the source code of a contract on the block explorer (Etherscan for Sepolia, Gnosisscan for mainnet). Then anyone can read the source code and compare it with the deployed bytecode.
+Verification publishes the source code of a contract on a block explorer. Then anyone can read the source code and compare it with the deployed bytecode.
 
-The repository uses the Etherscan API V2. This API has one endpoint and one API key for all chains. A `chainid` parameter selects the chain.
+The repository verifies on two explorers:
+
+- Etherscan (sepolia.etherscan.io for testnet). The Etherscan API V2 has one endpoint and one API key for all chains.
+- Blockscout. gnosisscan.io, the explorer for mainnet (Gnosis Chain), is a Blockscout explorer. The Blockscout PRO API also has one endpoint and one API key for all chains.
+
+The task sends each contract to each explorer that has a key in `.env`.
 
 1. Get an API key from etherscan.io.
-2. Add the key to `.env` as `ETHERSCAN_API_KEY`. The same key works for testnet and mainnet.
+2. Add the key to `.env` as `ETHERSCAN_API_KEY`.
+3. Get a free API key from dev.blockscout.com.
+4. Add the key to `.env` as `BLOCKSCOUT_API_KEY`.
 3. Verify all deployments of a network:
 
    ```bash
@@ -231,7 +238,9 @@ The repository uses the Etherscan API V2. This API has one endpoint and one API 
 
 The task reads each deployment record in `deployments/<network>/`. It uses the same compiler input, compiler version, and constructor arguments as the deployment. It skips contracts that are already verified.
 
-The deploy step with the tag `verify` (`deploy/*/010_deploy_verify.ts`) calls the same code after a deployment, if `ETHERSCAN_API_KEY` is set.
+The deploy step with the tag `verify` (`deploy/*/010_deploy_verify.ts`) calls the same code after a deployment, if one of the two keys is set.
+
+Blockscout can show a contract as a partial match. A partial match means that the bytecode matches, but the metadata hash at the end of the bytecode does not. The task sends a partially verified contract again, so that it can become a full match.
 
 Do not use `npx hardhat verify`. The installed `@nomicfoundation/hardhat-verify` version (2.0.5) supports only the Etherscan API V1, and Etherscan stopped the V1 API.
 
@@ -369,7 +378,7 @@ Since contracts are NOT upgradeable, upgrades require:
 - [ ] Pauser roles granted to multisig
 - [ ] Initial price set on oracle
 - [ ] Minimum validity configured
-- [ ] All contracts verified on Etherscan
+- [ ] All contracts verified on the explorers (Blockscout for mainnet)
 - [ ] Role setup verified
 - [ ] Test initial deposit and withdrawal
 - [ ] Test pause/unpause functionality
