@@ -1,5 +1,8 @@
-* @ethersphere/smart-contracts @darkobas2 @crtahlin
+# Default owners
+*             @0xCardiE @acud
 
-# Workflows, release configuration and packaging
-/.github/ @ethersphere/release-reviewers
-/docker/  @ethersphere/release-reviewers
+# CI, release and build files: release reviewers or this repo's owners
+/.github/     @ethersphere/release-reviewers @0xCardiE @acud
+/CODEOWNERS   @ethersphere/release-reviewers @0xCardiE @acud
+Dockerfile*   @ethersphere/release-reviewers @0xCardiE @acud
+/docker/      @ethersphere/release-reviewers
