@@ -22,7 +22,12 @@ const walletSecret = process.env.WALLET_SECRET === undefined ? 'undefined' : pro
 if (walletSecret === 'undefined') {
   console.log('Please set your WALLET_SECRET in a .env file');
 }
-const accounts = walletSecret.length === 64 ? [walletSecret] : { mnemonic: walletSecret };
+const toAccounts = (secret: string) => (secret.length === 64 ? [secret] : { mnemonic: secret });
+const accounts = toAccounts(walletSecret);
+
+// Mainnet (Gnosis) uses its own deployer key. Without WALLET_SECRET_MAINNET the mainnet network has no
+// account, so a mainnet deploy fails instead of signing with the testnet key.
+const mainnetAccounts = process.env.WALLET_SECRET_MAINNET ? toAccounts(process.env.WALLET_SECRET_MAINNET) : [];
 
 // Etherscan API V2: one Etherscan.io key for every chain.
 const etherscanApiKey = process.env.ETHERSCAN_API_KEY || '';
@@ -183,7 +188,7 @@ const config: HardhatUserConfig = {
     },
     mainnet: {
       url: PRIVATE_RPC_MAINNET ? PRIVATE_RPC_MAINNET : 'https://rpc.gnosischain.com',
-      accounts,
+      accounts: mainnetAccounts,
       chainId: 100,
       deploy: ['deploy/main/'],
     },
