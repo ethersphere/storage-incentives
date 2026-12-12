@@ -757,6 +757,41 @@ describe('PostageStamp', function () {
 
         expect(await postageStamp.firstBatchId()).equal(batch2Id);
       });
+
+      it('should top up a batch that shares its normalised balance with other batches', async function () {
+        // Three batches bought in one block with the same balance share one tree node.
+        // The tree used to keep a stale key index after `remove`, so re-inserting the
+        // last batch at the same value reverted with Panic(0x32).
+        const perChunk = price0 * initialBatchBlocks;
+        const nonces = [
+          '0x00000000000000000000000000000000000000000000000000000000000ab001',
+          '0x00000000000000000000000000000000000000000000000000000000000ab002',
+          '0x00000000000000000000000000000000000000000000000000000000000ab003',
+        ];
+        await mintAndApprove(deployer, stamper, postageStamp.address, (3 * perChunk * batchSize).toString());
+
+        await ethers.provider.send('evm_setAutomine', [false]);
+        try {
+          for (const nonce of nonces) {
+            await postageStamp.createBatch(stamper, perChunk, batch.depth, batch.bucketDepth, nonce, batch.immutable);
+          }
+          await ethers.provider.send('evm_mine', []);
+        } finally {
+          await ethers.provider.send('evm_setAutomine', [true]);
+        }
+
+        const ids = nonces.map((nonce) => computeBatchId(stamper, nonce));
+        const balances = await Promise.all(ids.map((id) => postageStamp.batchNormalisedBalance(id)));
+        expect(balances[1]).to.equal(balances[0]);
+        expect(balances[2]).to.equal(balances[0]);
+
+        await expect(postageStamp.topUp(ids[2], 0))
+          .to.emit(postageStamp, 'BatchTopUp')
+          .withArgs(ids[2], 0, balances[2]);
+        await expect(postageStamp.topUp(ids[1], 0))
+          .to.emit(postageStamp, 'BatchTopUp')
+          .withArgs(ids[1], 0, balances[1]);
+      });
     });
 
     describe('when increasing the depth', function () {
