@@ -12,6 +12,10 @@ This directory contains comprehensive documentation for the Swarm storage incent
 - **[StakeRegistry](./STAKING.md)** - Staking registry for node operators
 - **[Redistribution](./REDISTRIBUTION.md)** - Schelling game for reserve commitment
 
+### Security
+
+- **[Quantum readiness](./QUANTUM_READINESS.md)** - What a quantum computer breaks, what is safe, and what must change
+
 ### Deployment
 
 - **[Deployment Guide](./DEPLOYMENT.md)** - How to deploy and configure the contracts
