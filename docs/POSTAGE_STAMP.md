@@ -241,6 +241,7 @@ The contract implements `Pausable` from OpenZeppelin:
 
 See the [three-way gas comparison](POSTAGE_GAS.md) for measurements.
 
+- Each index node occupies two slots. The aggregate chunk count must stay below 2⁹⁶ and the sum of chunks times normalized balance below 2¹⁶⁰. Updates that exceed either bound revert.
 - Normalized balances must fit in 127 bits. Each descent visits at most 127 forks, regardless of how many batches expire.
 - The first price update in a round can pay for closing prior rounds. Measure it together with withdrawal.
 

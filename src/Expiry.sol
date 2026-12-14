@@ -2,6 +2,7 @@
 pragma solidity ^0.8.19;
 
 import "@openzeppelin/contracts/utils/math/Math.sol";
+import "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /// A compressed binary trie of normalised balances. Each subtree stores
 /// the two sums needed to value all its batches at any outpayment.
@@ -11,8 +12,8 @@ library Expiry {
     struct Node {
         uint128 left;
         uint128 right;
-        uint256 chunks;
-        uint256 value; // sum of chunks * normalised balance
+        uint96 chunks;
+        uint160 value; // sum of chunks * normalised balance
     }
 
     struct Index {
@@ -55,7 +56,7 @@ library Expiry {
         } else {
             assert(add);
         }
-        self.nodes[key] = Node(0, 0, size, size * balance);
+        self.nodes[key] = Node(0, 0, SafeCast.toUint96(size), SafeCast.toUint160(size * balance));
         if (id == 0 || id == key) {
             id = size == 0 ? 0 : key;
         } else {

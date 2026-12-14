@@ -926,6 +926,22 @@ describe('PostageStamp', function () {
         (await ethers.getContract('TestToken', stamper)).approve(postageStampStamper.address, transferAmount);
       });
 
+      it('rejects overflow of both packed sums without changing the live index', async function () {
+        const stamp = postageStampStamper;
+        const other = ethers.constants.HashZero;
+        const limit = ethers.BigNumber.from(2).pow(65);
+        const copy = (amount: string, depth: number) => stamp.copyBatch(stamper, amount, depth, 16, other, false);
+
+        await expect(copy('1', 96)).to.be.revertedWith("SafeCast: value doesn't fit in 96 bits");
+        await expect(copy(limit.toString(), 95)).to.be.revertedWith("SafeCast: value doesn't fit in 160 bits");
+        await stamp.copyBatch(stamper, limit.sub(1), 95, 16, batch.id, false);
+        await expect(copy('1', 95)).to.be.reverted; // 2^96 chunks
+        await expect(copy('2', 94)).to.be.reverted; // weighted balance of 2^160
+        expect(await stamp.validChunkCount()).to.equal(ethers.BigNumber.from(2).pow(95));
+        expect(await stamp.remainingBalance(batch.id)).to.equal(limit.sub(1));
+        expect(await stamp.batchOwner(other)).to.equal(zeroAddress);
+      });
+
       it('splits shared balances on top-up and dilution, then expires each at equality', async function () {
         const stamp = postageStampStamper;
         const ids = [1, 2, 3].map((i) => ethers.utils.hexZeroPad(ethers.utils.hexlify(i), 32));
