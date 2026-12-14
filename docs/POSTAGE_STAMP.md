@@ -41,7 +41,9 @@ struct Batch {
 
 ### Balance index
 
-[Expiry.sol](../src/Expiry.sol) groups batches with equal normalized balances in a compressed binary trie. Each subtree stores its total chunks and the sum of chunks times normalized balance. At outpayment `p`, the unspent value of a live subtree is `value - chunks * p`. Settlement credits the decrease in unspent value after removing the expired prefix.
+[Expiry.sol](../src/Expiry.sol) splits each normalized balance into a bucket number and a 16-bit offset. Equal balances share one slot. A second distinct offset activates a local binary trie. When only one offset remains, updates use the bucket directly again.
+
+A hierarchy of bitmaps skips empty ranges. Settlement drops whole expired buckets and cuts only the last bucket at the exact offset. At outpayment `p`, live batches have `value - chunks * p` left to spend. The decrease in this amount funds the pot. Bucket width never rounds a payment or extends validity.
 
 ## Functions
 
@@ -153,6 +155,8 @@ lastUpdatedBlock = block.number
 
 Anyone can settle through the current block. The first settlement or price change in each 152-block round first closes all elapsed rounds at the current round's starting block. A price change records that boundary before replacing the old rate. Creation and depth changes settle before changing capacity. A top-up moves a still-live balance without changing capacity.
 
+For a dense backlog, call `settleThrough(to)` with increasing cumulative outpayments. Each call advances from `lastExpiryBalance` up to the chosen amount. Before the current round has opened in the contract, the maximum is the outpayment at its starting block. After that, the maximum is the current outpayment. This prevents a partial settlement from paying open-round fees early.
+
 Batch getters hide expired records immediately. Their IDs can be reused. Detached nodes and old batch records remain in storage. The former `expireLimited`, `expiredBatchesExist`, `firstBatchId` and `isBatchesTreeEmpty` methods are removed.
 
 ### Pot Withdrawal
@@ -239,10 +243,10 @@ The contract implements `Pausable` from OpenZeppelin:
 
 ## Gas Considerations
 
-See the [three-way gas comparison](POSTAGE_GAS.md) for measurements.
+See the [gas comparison](POSTAGE_GAS.md) for measurements.
 
-- Each index node occupies two slots. The aggregate chunk count must stay below 2⁹⁶ and the sum of chunks times normalized balance below 2¹⁶⁰. Updates that exceed either bound revert.
-- Normalized balances must fit in 127 bits. Each descent visits at most 127 forks, regardless of how many batches expire.
+- Each local trie node occupies one slot. The aggregate chunk count must stay below 2⁹⁶ and the sum of chunks times normalized balance below 2¹⁶⁰. Updates that exceed either bound revert.
+- Normalized balances must fit in 127 bits. A local trie visits at most 16 forks. Settlement cost grows with occupied buckets crossed.
 - The first price update in a round can pay for closing prior rounds. Measure it together with withdrawal.
 
 ## Examples

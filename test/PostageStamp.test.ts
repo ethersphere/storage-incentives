@@ -944,6 +944,38 @@ describe('PostageStamp', function () {
         expect(await stamp.batchOwner(other)).to.equal(zeroAddress);
       });
 
+      it('settles exact offsets, word boundaries and sparse gaps in steps', async function () {
+        const stamp = postageStampStamper;
+        const width = 2 ** 16;
+        const balances = [1, 1, 2, width - 1, width, 255 * width, 256 * width, 2 ** 48 + 1];
+        for (const [i, balance] of balances.entries()) {
+          await stamp.copyBatch(stamper, balance, 17, 16, ethers.utils.hexZeroPad(ethers.utils.hexlify(i), 32), false);
+        }
+        await mineNBlocks(152 - ((await getBlockNumber()) % 152));
+        await setPrice(2 ** 49);
+        const chunks = ethers.BigNumber.from(2).pow(17);
+        for (const to of [1, 2, width - 1, width, 256 * width - 1, 256 * width, 2 ** 48, 2 ** 48 + 1]) {
+          await stamp.settleThrough(to);
+          const spent = balances.reduce((sum, value) => sum + Math.min(value, to), 0);
+          expect(await stamp.pot()).to.equal(chunks.mul(spent));
+          expect(await stamp.validChunkCount()).to.equal(chunks.mul(balances.filter((x) => x > to).length));
+        }
+        await expect(stamp.settleThrough(0)).to.be.reverted;
+      });
+
+      it('keeps partial settlement inside the unpaid round boundary', async function () {
+        const stamp = postageStampStamper;
+        await stamp.copyBatch(stamper, 500, 17, 16, batch.id, false);
+        await mineNBlocks(152 - ((await getBlockNumber()) % 152) - 1);
+        await setPrice(1);
+        await mineNBlocks(160);
+        await expect(stamp.settleThrough(153)).to.be.reverted;
+        await stamp.settleThrough(152);
+        expect(await stamp.pot()).to.equal(152 * batchSize);
+        await stamp.settle();
+        expect(await stamp.pot()).to.equal(163 * batchSize);
+      });
+
       it('splits shared balances on top-up and dilution, then expires each at equality', async function () {
         const stamp = postageStampStamper;
         const ids = [1, 2, 3].map((i) => ethers.utils.hexZeroPad(ethers.utils.hexlify(i), 32));

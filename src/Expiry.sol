@@ -4,101 +4,163 @@ pragma solidity ^0.8.19;
 import "@openzeppelin/contracts/utils/math/Math.sol";
 import "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
-/// A compressed binary trie of normalised balances. Each subtree stores
-/// the two sums needed to value all its batches at any outpayment.
-/// Leaves are odd (2 * balance + 1). A fork is the midpoint of the
-/// smallest power-of-two interval containing its children.
+/// Split balances into 16-bit offsets and a sparse directory of occupied buckets.
+/// Only distinct offsets in the same bucket need a local binary trie.
 library Expiry {
-    struct Node {
-        uint128 left;
-        uint128 right;
+    struct Index {
         uint96 chunks;
         uint160 value; // sum of chunks * normalised balance
+        mapping(uint256 => Bucket) buckets;
+        mapping(uint256 => uint256) bitmap;
     }
 
-    struct Index {
-        uint128 root;
-        uint128 earliest; // lower bound until the next charge
-        mapping(uint128 => Node) nodes;
+    struct Bucket {
+        uint24 root;
+        uint96 chunks;
+        uint112 value; // sum of chunks * offset
+        mapping(uint24 => Node) nodes;
     }
 
-    function chunks(Index storage self) internal view returns (uint256) {
-        return self.nodes[self.root].chunks;
+    struct Node {
+        uint24 left;
+        uint24 right;
+        uint96 chunks;
+        uint112 value;
     }
 
-    function _join(Index storage self, uint128 fork, uint128 left, uint128 right) private returns (uint128) {
+    // The leading byte orders paths by length, so the first set bit at
+    // each level leads to the smallest bucket even across large gaps.
+    function _path(uint256 number) private pure returns (uint256) {
+        uint256 length = Math.log256(number) + 1;
+        return (length << (8 * length)) | number;
+    }
+
+    function _toggle(Index storage self, uint256 number) private {
+        for (uint256 id = _path(number); id != 0; id >>= 8) {
+            uint256 word = self.bitmap[id >> 8];
+            uint256 next = word ^ (1 << (id & 255));
+            self.bitmap[id >> 8] = next;
+            if (word != 0 && next != 0) break;
+        }
+    }
+
+    function _lowest(uint256 word) private pure returns (uint256) {
+        return Math.log2(word & (~word + 1));
+    }
+
+    function _first(Index storage self, uint256 from, uint256 to) private view returns (uint256) {
+        // Most charges stay inside a single 256-bucket word.
+        if (from >> 8 == to >> 8) {
+            uint256 word = self.bitmap[_path(from) >> 8];
+            return word == 0 ? to + 1 : (from & ~uint256(255)) | _lowest(word);
+        }
+        uint256 length = _lowest(self.bitmap[0]);
+        uint256 id = length;
+        for (uint256 i; i < length; ++i) id = (id << 8) | _lowest(self.bitmap[id]);
+        return id ^ (length << (8 * length));
+    }
+
+    function update(Index storage self, uint256 balance, uint256 size, bool add) internal {
+        require(balance < 1 << 127, "Balance too large");
+        uint96 count = SafeCast.toUint96(size);
+        uint160 value = SafeCast.toUint160(size * balance);
+        self.chunks = add ? self.chunks + count : self.chunks - count;
+        self.value = add ? self.value + value : self.value - value;
+
+        uint256 number = balance >> 16;
+        Bucket storage b = self.buckets[number];
+        bool empty = b.chunks == 0;
+        uint24 key = uint24(uint16(balance)) * 2 + 1;
+        if (empty || b.root == key) {
+            b.chunks = add ? b.chunks + count : b.chunks - count;
+            b.value = uint112(b.chunks) * uint16(balance);
+            b.root = b.chunks == 0 ? 0 : key;
+        } else {
+            // Materialise the first leaf only when a second offset appears.
+            if (b.root & 1 != 0) b.nodes[b.root] = Node(0, 0, b.chunks, b.value);
+            _update(b, key, count, add);
+        }
+        if (empty != (b.chunks == 0)) _toggle(self, number);
+    }
+
+    function charge(Index storage self, uint256 from, uint256 to) internal returns (uint256) {
+        if (from == to || self.chunks == 0) return 0;
+        uint256 before = self.value - self.chunks * from;
+        while (self.chunks != 0) {
+            uint256 number = _first(self, from >> 16, to >> 16);
+            if (number > to >> 16) break;
+            Bucket storage b = self.buckets[number];
+            uint96 count = b.chunks;
+            uint112 value = b.value;
+            if (number == to >> 16) _cut(b, uint16(to));
+            else delete self.buckets[number];
+            uint96 expired = count - b.chunks;
+            self.chunks -= expired;
+            self.value -= uint160((number << 16) * expired + (value - b.value));
+            if (b.chunks != 0) break;
+            _toggle(self, number);
+            if (number == to >> 16) break;
+        }
+        return before - (self.value - self.chunks * to);
+    }
+
+    function _join(Bucket storage b, uint24 fork, uint24 left, uint24 right) private returns (uint24) {
         if (left == 0) return right;
         if (right == 0) return left;
-        Node storage a = self.nodes[left];
-        Node storage b = self.nodes[right];
-        self.nodes[fork] = Node(left, right, a.chunks + b.chunks, a.value + b.value);
+        Node memory a = b.nodes[left];
+        Node memory c = b.nodes[right];
+        b.nodes[fork] = Node(left, right, a.chunks + c.chunks, a.value + c.value);
         return fork;
     }
 
-    /// Move one batch into or out of its leaf. Only forks on its path change.
-    function update(Index storage self, uint256 balance, uint256 size, bool add) internal {
-        require(balance < 1 << 127, "Balance too large");
-        if (add && (self.root == 0 || balance < self.earliest)) self.earliest = uint128(balance);
-        uint128 key = uint128(2 * balance + 1);
-        uint128 id = self.root;
-        uint128[127] memory path;
+    // Odd keys encode leaves. A fork is the midpoint of the smallest
+    // power-of-two interval containing both children.
+    function _update(Bucket storage b, uint24 key, uint96 size, bool add) private {
+        uint24 id = b.root;
+        uint24[16] memory path;
         uint256 n;
-        while (id != 0 && id & 1 == 0) {
-            // The lowest set bit of the midpoint is the half-width.
-            if ((key ^ id) >= 2 * uint256(id & (~id + 1))) break;
+        while (id & 1 == 0 && (key ^ id) < 2 * (id & (~id + 1))) {
             path[n++] = id;
-            id = key < id ? self.nodes[id].left : self.nodes[id].right;
+            id = key < id ? b.nodes[id].left : b.nodes[id].right;
         }
-
         if (id == key) {
-            uint256 old = self.nodes[key].chunks;
+            uint96 old = b.nodes[key].chunks;
             size = add ? old + size : old - size;
-        } else {
-            assert(add);
-        }
-        self.nodes[key] = Node(0, 0, SafeCast.toUint96(size), SafeCast.toUint160(size * balance));
-        if (id == 0 || id == key) {
+        } else assert(add);
+        b.nodes[key] = Node(0, 0, size, uint112(size) * (key >> 1));
+        if (id == key) {
             id = size == 0 ? 0 : key;
         } else {
-            uint128 bit = uint128(1 << Math.log2(key ^ id));
-            uint128 fork = (key & ~(bit - 1)) | bit;
-            id = key < id ? _join(self, fork, key, id) : _join(self, fork, id, key);
+            uint24 bit = uint24(1 << Math.log2(key ^ id));
+            uint24 fork = (key & ~(bit - 1)) | bit;
+            id = key < id ? _join(b, fork, key, id) : _join(b, fork, id, key);
         }
-
-        while (n != 0) {
-            uint128 fork = path[--n];
-            Node storage p = self.nodes[fork];
-            id = key < fork ? _join(self, fork, id, p.right) : _join(self, fork, p.left, id);
-        }
-        self.root = id;
+        _rebuild(b, path, n, key, id);
     }
 
-    /// Drop the expired prefix in one descent. Each right turn discards
-    /// an entire left subtree. Only left turns need rebuilding.
-    function charge(Index storage self, uint256 from, uint256 to) internal returns (uint256) {
-        uint128 id = self.root;
-        if (id == 0 || from == to) return 0;
-        if (to < self.earliest) return self.nodes[id].chunks * (to - from);
-        uint256 before = self.nodes[id].value - self.nodes[id].chunks * from;
-        uint128[127] memory path;
+    // Only the final bucket can need a partial cut. Right turns drop the left subtree.
+    function _cut(Bucket storage b, uint16 offset) private {
+        uint24 id = b.root;
+        uint24[16] memory path;
         uint256 n;
         while (id & 1 == 0) {
-            if (to < id >> 1) {
+            if (offset < id >> 1) {
                 path[n++] = id;
-                id = self.nodes[id].left;
-            } else {
-                id = self.nodes[id].right;
-            }
+                id = b.nodes[id].left;
+            } else id = b.nodes[id].right;
         }
-        if (id >> 1 <= to) id = 0;
+        if (id >> 1 <= offset) id = 0;
+        if (id != b.root) _rebuild(b, path, n, 0, id);
+    }
+
+    function _rebuild(Bucket storage b, uint24[16] memory path, uint256 n, uint24 key, uint24 id) private {
         while (n != 0) {
-            uint128 fork = path[--n];
-            id = _join(self, fork, id, self.nodes[fork].right);
+            uint24 fork = path[--n];
+            Node storage p = b.nodes[fork];
+            id = key < fork ? _join(b, fork, id, p.right) : _join(b, fork, p.left, id);
         }
-        self.root = id;
-        uint256 afterCharge = self.nodes[id].value - self.nodes[id].chunks * to;
-        while (id != 0 && id & 1 == 0) id = self.nodes[id].left;
-        self.earliest = id >> 1;
-        return before - afterCharge;
+        b.root = id;
+        b.chunks = b.nodes[id].chunks;
+        b.value = b.nodes[id].value;
     }
 }

@@ -413,6 +413,15 @@ contract PostageStamp is AccessControl, Pausable {
         lastExpiryBalance = to;
     }
 
+    /// Advance a dense backlog in smaller steps without crossing an unclosed round.
+    function settleThrough(uint256 to) external {
+        uint256 start = block.number - (block.number % ROUND_LENGTH);
+        uint256 limit = currentTotalOutPayment();
+        if (start != roundStart) limit -= (block.number - start) * lastPrice;
+        require(lastExpiryBalance <= to && to <= limit, "Outside settlement interval");
+        _charge(to);
+    }
+
     function settle() public {
         _closeRounds();
         _charge(currentTotalOutPayment());
@@ -420,7 +429,7 @@ contract PostageStamp is AccessControl, Pausable {
 
     /// Live capacity at the last settlement.
     function validChunkCount() public view returns (uint256) {
-        return expiry.chunks();
+        return expiry.chunks;
     }
 
     /// Amount available to the next winner, excluding the open round.
