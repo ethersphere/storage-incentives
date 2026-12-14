@@ -9,7 +9,7 @@ The `PostageStamp` contract manages postage stamp batches that users purchase to
 Users buy postage stamps (batches) upfront to pay for future data storage. The contract:
 - Tracks batches with their storage capacity and balance
 - Manages batch expiration based on price accumulation
-- Accumulates expired batch funds into a pot for redistribution
+- Accumulates earned storage fees into a pot for redistribution
 - Provides role-based access for price updates and withdrawals
 
 ## Key Concepts
@@ -34,17 +34,16 @@ struct Batch {
     uint8 depth;                      // Total depth (2^depth = max chunks)
     uint8 bucketDepth;               // Bucket depth for addressing
     bool immutableFlag;              // Whether batch can be modified
+    uint64 lastUpdatedBlockNumber;   // Last update block
     uint256 normalisedBalance;       // Normalized balance per chunk
-    uint256 lastUpdatedBlockNumber;   // Last update timestamp
 }
 ```
 
-### Order Statistics Tree
+### Balance index
 
-Batches are stored in an ordered tree structure sorted by normalized balance. This enables:
-- Efficient expiration checking (start from lowest balance)
-- O(log n) operations for insert/remove
-- Predictable gas costs for batch lookups
+[Expiry.sol](../src/Expiry.sol) splits each normalized balance into a bucket number and a 16-bit offset. Equal balances share one slot. A second distinct offset activates a local binary trie. When only one offset remains, updates use the bucket directly again.
+
+A hierarchy of bitmaps skips empty ranges. Settlement drops whole expired buckets and cuts only the last bucket at the exact offset. At outpayment `p`, live batches have `value - chunks * p` left to spend. The decrease in this amount funds the pot. Bucket width never rounds a payment or extends validity.
 
 ## Functions
 
@@ -88,7 +87,7 @@ Adds more balance to an existing batch.
 **Effects**:
 - Transfers tokens from caller
 - Updates normalized balance
-- Reinserts batch into tree with new balance
+- Moves the batch capacity to the new balance
 
 #### increaseDepth()
 Increases the depth (capacity) of a batch.
@@ -152,21 +151,13 @@ lastUpdatedBlock = block.number
 
 ### Expiration Management
 
-#### expireLimited()
-Reclaims expired batches (called automatically or manually).
+#### settle()
 
-**Parameters**:
-- `limit`: Maximum number of batches to expire (prevents gas limit issues)
+Anyone can settle through the current block. The first settlement or price change in each 152-block round first closes all elapsed rounds at the current round's starting block. A price change records that boundary before replacing the old rate. Creation and depth changes settle before changing capacity. A top-up moves a still-live balance without changing capacity.
 
-**Logic**:
-1. Iterate batches in ascending balance order
-2. If `remainingBalance(batch) <= 0`:
-   - Remove chunks from `validChunkCount`
-   - Add to pot: `pot += batchSize * (normalizedBalance - lastExpiryBalance)`
-   - Delete batch
-3. For remaining valid batches:
-   - `pot += validChunkCount * (currentTotalOutPayment - lastExpiryBalance)`
-4. Update `lastExpiryBalance`
+For a dense backlog, call `settleThrough(to)` with increasing cumulative outpayments. Each call advances from `lastExpiryBalance` up to the chosen amount. Before the current round has opened in the contract, the maximum is the outpayment at its starting block. After that, the maximum is the current outpayment. This prevents a partial settlement from paying open-round fees early.
+
+Batch getters hide expired records immediately. Their IDs can be reused. Detached nodes and old batch records remain in storage. The former `expireLimited`, `expiredBatchesExist`, `firstBatchId` and `isBatchesTreeEmpty` methods are removed.
 
 ### Pot Withdrawal
 
@@ -179,7 +170,7 @@ Withdraws the accumulated pot to a beneficiary.
 **Requirements**:
 - Only `REDISTRIBUTOR_ROLE` can call
 
-**Returns**: Transfers current pot amount and resets it to 0
+**Returns**: Transfers earnings from completed rounds up to the token balance. Skipped rounds roll forward. The open round stays in `pot`.
 
 ### View Functions
 
@@ -190,10 +181,10 @@ Returns the unused balance per chunk for a batch.
 Returns the total per-chunk cost since contract deployment.
 
 #### totalPot()
-Returns the current pot amount (also calls `expireLimited`).
+Calls `settle()` and returns the amount available for withdrawal.
 
 #### validChunkCount
-Public variable representing total chunks available from all active batches.
+Live chunks at the last settlement.
 
 #### minimumInitialBalancePerChunk()
 Returns minimum balance for 24h validity: `minimumValidityBlocks * lastPrice`
@@ -252,9 +243,11 @@ The contract implements `Pausable` from OpenZeppelin:
 
 ## Gas Considerations
 
-- Batch expiration is bounded (`expireLimited()`) to prevent gas limit issues
-- Tree operations are O(log n)
-- Bulk imports optimize gas usage (60-90 batches per transaction)
+See the [gas comparison](POSTAGE_GAS.md) for measurements.
+
+- Each local trie node occupies one slot. The aggregate chunk count must stay below 2⁹⁶ and the sum of chunks times normalized balance below 2¹⁶⁰. Updates that exceed either bound revert.
+- Normalized balances must fit in 127 bits. A local trie visits at most 16 forks. Settlement cost grows with occupied buckets crossed.
+- The first price update in a round can pay for closing prior rounds. Measure it together with withdrawal.
 
 ## Examples
 
@@ -318,7 +311,6 @@ error BatchExpired();                 // Batch has expired
 error BatchTooSmall();                // Depth too small for top-up
 error NotBatchOwner();                // Caller is not batch owner
 error PriceOracleOnly();              // Only price oracle can set price
-error InsufficienChunkCount();        // Invalid chunk count
 error OnlyRedistributor();            // Only redistributor can withdraw
 error OnlyPauser();                   // Only pauser can pause/unpause
 ```

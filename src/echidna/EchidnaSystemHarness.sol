@@ -64,7 +64,7 @@ contract EchidnaSystemActor {
     }
 
     function callExpireAll() external returns (bool ok) {
-        (ok, ) = address(stamp).call(abi.encodeWithSelector(stamp.expireLimited.selector, type(uint256).max));
+        (ok, ) = address(stamp).call(abi.encodeWithSelector(stamp.settle.selector));
     }
 
     function callCommit(bytes32 obfuscatedHash, uint64 roundNumber) external returns (bool ok) {
