@@ -45,7 +45,7 @@ const round2Anchor = '0xac33ff75c19e70fe83507db0d683fd3465c996598dc972688b7ace67
 // start round number after mintToNode(red, 0) -> without claim
 const roundAnchorBase = '0xa54b3e90672405a607381bd4d34034a12c5aad31607067a7ad26573f504ad6e2';
 
-const maxInt256 = 0xffff; //js can't handle the full maxInt256 value
+const closedBlocks = (claim: number, created: number) => Math.max(0, claim - (claim % roundLength) - created);
 
 // Named accounts used by tests.
 let deployer: string, stamper: string, pauser: string;
@@ -332,7 +332,7 @@ describe('Redistribution', function () {
 
       await mintAndApprove(deployer, stamper, postage.address, transferAmount.toString());
 
-      await postage.expireLimited(maxInt256); //for testing
+      await postage.settle(); //for testing
       await postage.createBatch(
         stamper,
         batch.initialPaymentPerChunk,
@@ -900,8 +900,8 @@ describe('Redistribution', function () {
           }
 
           const expectedPotPayout =
-            (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-            (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth + // batch in the beforeHook
+            closedBlocks(receipt2.blockNumber, copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+            closedBlocks(receipt2.blockNumber, stampCreatedBlock) * price1 * 2 ** batch.depth + // batch in the beforeHook
             (options?.additionalReward ? options?.additionalReward : 0);
 
           expect(await token.balanceOf(node_5)).to.be.eq(expectedPotPayout);
@@ -997,7 +997,7 @@ describe('Redistribution', function () {
           const receipt2 = await tx2.wait();
           await claimEventChecks(tx2, sanityHash, sanityDepth, {
             additionalReward:
-              (receipt2.blockNumber - copyBatch2.tx.blockNumber) * price1 * 2 ** copyBatch2.postageDepth,
+              closedBlocks(receipt2.blockNumber, copyBatch2.tx.blockNumber) * price1 * 2 ** copyBatch2.postageDepth,
           });
         });
 
@@ -1245,7 +1245,7 @@ describe('Redistribution', function () {
               batch.immutable
             );
             await mineNBlocks(1); // in order to expire batch
-            await postage.expireLimited(1); // remove batch
+            await postage.settle();
             const batchReceipt = await batchTx.wait();
             const batchCreatedEvent = batchReceipt.events.filter((e: { event: string }) => e.event === 'BatchCreated');
             const batchId = Buffer.from(arrayify(batchCreatedEvent[0].args[0]));
@@ -1404,8 +1404,8 @@ describe('Redistribution', function () {
             // https://github.com/ethers-io/ethers.js/discussions/3057?sort=top
 
             const expectedPotPayout =
-              (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-              (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
+              closedBlocks(receipt2.blockNumber, copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+              closedBlocks(receipt2.blockNumber, stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
 
             expect(await token.balanceOf(node_5)).to.be.eq(expectedPotPayout);
 
@@ -1479,8 +1479,8 @@ describe('Redistribution', function () {
             }
 
             const expectedPotPayout =
-              (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-              (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
+              closedBlocks(receipt2.blockNumber, copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+              closedBlocks(receipt2.blockNumber, stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
 
             expect(await token.balanceOf(winnerOwner)).to.be.eq(expectedPotPayout);
 
@@ -1530,8 +1530,8 @@ describe('Redistribution', function () {
             const receipt2 = await tx2.wait();
 
             const expectedPotPayout =
-              (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-              (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
+              closedBlocks(receipt2.blockNumber, copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+              closedBlocks(receipt2.blockNumber, stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
             expect(await token.balanceOf(winnerOwner)).to.be.eq(expectedPotPayout);
 
             const sr = await ethers.getContract('StakeRegistry');

@@ -60,3 +60,5 @@ prover/snark/keys*/
 deployments/snarklocal/
 deployments/zklocal/
 
+# Local design notes and conversation archive
+/private/
