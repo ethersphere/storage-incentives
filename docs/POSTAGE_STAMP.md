@@ -43,6 +43,8 @@ struct Batch {
 
 [Expiry.sol](../src/Expiry.sol) splits each normalized balance into a bucket number and a 16-bit offset. Equal balances share one slot. A second distinct offset activates a local binary trie. When only one offset remains, updates use the bucket directly again.
 
+Each group of 16 consecutive buckets gets a one-slot superbucket summary when its second bucket becomes occupied. The bitmap records membership. The summary stores total chunks and their weighted normalized balance. Settlement can drop the whole group in one step. For a partial group it sums up to eight occupied headers on one side of the cutoff and derives the other side by subtraction. When only one bucket remains, the summary is removed. Detached child headers remain in storage and cannot be reused because cumulative expenditure only increases.
+
 A hierarchy of bitmaps skips empty ranges. Settlement drops whole expired buckets and cuts only the last bucket at the exact offset. At outpayment `p`, live batches have `value - chunks * p` left to spend. The decrease in this amount funds the pot. Bucket width never rounds a payment or extends validity.
 
 ## Functions
@@ -246,7 +248,7 @@ The contract implements `Pausable` from OpenZeppelin:
 See the [gas comparison](POSTAGE_GAS.md) for measurements.
 
 - Each local trie node occupies one slot. The aggregate chunk count must stay below 2⁹⁶ and the sum of chunks times normalized balance below 2¹⁶⁰. Updates that exceed either bound revert.
-- Normalized balances must fit in 127 bits. A local trie visits at most 16 forks. Settlement cost grows with occupied buckets crossed.
+- Normalized balances must fit in 127 bits. A local trie visits at most 16 forks. Settlement cost grows with occupied groups crossed.
 - The first price update in a round can pay for closing prior rounds. Measure it together with withdrawal.
 
 ## Examples

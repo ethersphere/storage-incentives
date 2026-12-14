@@ -12,6 +12,13 @@ library Expiry {
         uint160 value; // sum of chunks * normalised balance
         mapping(uint256 => Bucket) buckets;
         mapping(uint256 => uint256) bitmap;
+        mapping(uint256 => Superbucket) groups;
+    }
+
+    // Present only for groups with two or more occupied buckets.
+    struct Superbucket {
+        uint96 chunks;
+        uint160 value; // absolute, like Index.value
     }
 
     struct Bucket {
@@ -35,12 +42,13 @@ library Expiry {
         return (length << (8 * length)) | number;
     }
 
-    function _toggle(Index storage self, uint256 number) private {
+    function _toggle(Index storage self, uint256 number, uint256 mask) private {
         for (uint256 id = _path(number); id != 0; id >>= 8) {
             uint256 word = self.bitmap[id >> 8];
-            uint256 next = word ^ (1 << (id & 255));
+            uint256 next = word ^ mask;
             self.bitmap[id >> 8] = next;
             if (word != 0 && next != 0) break;
+            mask = 1 << ((id >> 8) & 255);
         }
     }
 
@@ -58,6 +66,33 @@ library Expiry {
         uint256 id = length;
         for (uint256 i; i < length; ++i) id = (id << 8) | _lowest(self.bitmap[id]);
         return id ^ (length << (8 * length));
+    }
+
+    // Sixteen consecutive bucket bits always fit in the same directory word.
+    function _members(Index storage self, uint256 number) private view returns (uint256) {
+        return (self.bitmap[_path(number) >> 8] >> (number & 0xf0)) & 0xffff;
+    }
+
+    function _adjust(Index storage self, uint256 number, uint96 count, uint160 value, bool add, bool flipped) private {
+        uint256 bit = 1 << (number & 0xf);
+        uint256 others = _members(self, number) & ~bit;
+        if (flipped) _toggle(self, number, bit << (number & 0xf0));
+        if (others == 0) return;
+
+        Superbucket storage group = self.groups[number >> 4];
+        if (flipped && (others & (others - 1)) == 0) {
+            if (!add) {
+                delete self.groups[number >> 4];
+                return;
+            }
+            // Promotion needs only the single sibling's header.
+            uint256 sibling = (number & ~uint256(0xf)) | _lowest(others);
+            Bucket storage b = self.buckets[sibling];
+            group.chunks = b.chunks;
+            group.value = uint160((sibling << 16) * b.chunks + b.value);
+        }
+        group.chunks = add ? group.chunks + count : group.chunks - count;
+        group.value = add ? group.value + value : group.value - value;
     }
 
     function update(Index storage self, uint256 balance, uint256 size, bool add) internal {
@@ -80,7 +115,37 @@ library Expiry {
             if (b.root & 1 != 0) b.nodes[b.root] = Node(0, 0, b.chunks, b.value);
             _update(b, key, count, add);
         }
-        if (empty != (b.chunks == 0)) _toggle(self, number);
+        _adjust(self, number, count, value, add, empty != (b.chunks == 0));
+    }
+
+    // Clear whole child buckets in one bitmap write. At a cut near the end
+    // of the group, count survivors and subtract them from the stored total.
+    function _drop(Index storage self, uint256 number, uint256 mask, uint256 target) private {
+        uint256 base = number & ~uint256(0xf);
+        uint256 distance = target - base;
+        uint256 keep = (mask >> distance) << distance;
+        uint256 gone = mask ^ keep;
+        Superbucket memory total = self.groups[number >> 4];
+        bool tail = keep == 0 || target - number >= 8;
+        uint256 bits = tail ? keep : gone;
+        uint96 count;
+        uint160 value;
+        while (bits != 0) {
+            uint256 child = base | _lowest(bits);
+            Bucket storage b = self.buckets[child];
+            count += b.chunks;
+            value += uint160((child << 16) * b.chunks + b.value);
+            bits &= bits - 1;
+        }
+        if (tail) {
+            count = total.chunks - count;
+            value = total.value - value;
+        }
+        self.chunks -= count;
+        self.value -= value;
+        if (keep == 0 || (keep & (keep - 1)) == 0) delete self.groups[number >> 4];
+        else self.groups[number >> 4] = Superbucket(total.chunks - count, total.value - value);
+        _toggle(self, number, gone << (number & 0xf0));
     }
 
     function charge(Index storage self, uint256 from, uint256 to) internal returns (uint256) {
@@ -89,16 +154,24 @@ library Expiry {
         while (self.chunks != 0) {
             uint256 number = _first(self, from >> 16, to >> 16);
             if (number > to >> 16) break;
+            if (number < to >> 16) {
+                uint256 mask = _members(self, number);
+                if ((mask & (mask - 1)) != 0) {
+                    _drop(self, number, mask, to >> 16);
+                    continue;
+                }
+            }
             Bucket storage b = self.buckets[number];
             uint96 count = b.chunks;
             uint112 value = b.value;
             if (number == to >> 16) _cut(b, uint16(to));
             else delete self.buckets[number];
             uint96 expired = count - b.chunks;
+            if (expired == 0) break;
+            uint160 spent = uint160((number << 16) * expired + (value - b.value));
             self.chunks -= expired;
-            self.value -= uint160((number << 16) * expired + (value - b.value));
-            if (b.chunks != 0) break;
-            _toggle(self, number);
+            self.value -= spent;
+            _adjust(self, number, expired, spent, false, b.chunks == 0);
             if (number == to >> 16) break;
         }
         return before - (self.value - self.chunks * to);

@@ -963,6 +963,40 @@ describe('PostageStamp', function () {
         await expect(stamp.settleThrough(0)).to.be.reverted;
       });
 
+      it('retires full and partial superbuckets across bitmap words without losing the live suffix', async function () {
+        const stamp = postageStampStamper;
+        const w = 2 ** 16;
+        const balances = Array.from({ length: 64 }, (_, i) => (224 + i) * w + 1);
+        balances.push(255 * w + 2, 255 * w + 2, 256 * w + 3, 2 ** 48);
+        for (const [i, balance] of balances.entries()) {
+          await stamp.copyBatch(stamper, balance, 17, 16, ethers.utils.hexZeroPad(ethers.utils.hexlify(i), 32), false);
+        }
+        await mineNBlocks(152 - ((await getBlockNumber()) % 152));
+        await setPrice(2 ** 48);
+        const chunks = ethers.BigNumber.from(2).pow(17);
+        for (const to of [227 * w, 255 * w + 1, 256 * w + 1, 265 * w, 288 * w, 2 ** 48]) {
+          await stamp.settleThrough(to);
+          const paid = balances.reduce((sum, balance) => sum + Math.min(balance, to), 0);
+          expect(await stamp.pot()).to.equal(chunks.mul(paid));
+          expect(await stamp.validChunkCount()).to.equal(chunks.mul(balances.filter((b) => b > to).length));
+        }
+      });
+
+      it('demotes and rebuilds a superbucket when a batch moves out and back', async function () {
+        const stamp = postageStampStamper;
+        const w = 2 ** 16;
+        const id = ethers.constants.HashZero;
+        await stamp.copyBatch(stamper, 10 * w, 17, 16, batch.id, false);
+        await stamp.copyBatch(stamper, 15 * w, 17, 16, id, true);
+        await mintAndApprove(deployer, stamper, stamp.address, (w * batchSize).toString());
+        await stamp.topUp(id, w);
+        await stamp.increaseDepth(id, 18);
+        await setPrice(16 * w);
+        await stamp.settle();
+        expect(await stamp.pot()).to.equal(26 * w * batchSize);
+        expect(await stamp.validChunkCount()).to.equal(0);
+      });
+
       it('keeps partial settlement inside the unpaid round boundary', async function () {
         const stamp = postageStampStamper;
         await stamp.copyBatch(stamper, 500, 17, 16, batch.id, false);
