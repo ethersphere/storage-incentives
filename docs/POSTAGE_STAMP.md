@@ -34,8 +34,8 @@ struct Batch {
     uint8 depth;                      // Total depth (2^depth = max chunks)
     uint8 bucketDepth;               // Bucket depth for addressing
     bool immutableFlag;              // Whether batch can be modified
+    uint64 lastUpdatedBlockNumber;   // Last update block
     uint256 normalisedBalance;       // Normalized balance per chunk
-    uint256 lastUpdatedBlockNumber;   // Last update timestamp
 }
 ```
 

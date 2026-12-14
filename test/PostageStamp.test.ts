@@ -658,8 +658,10 @@ describe('PostageStamp', function () {
         const expectedNormalisedBalanceAfter =
           currentTotalOutPaymentNextBlock + remainingBalanceNextBlock / 2 ** depthChange;
 
-        await postageStamp.increaseDepth(batch.id, newDepth);
+        const tx = await postageStamp.increaseDepth(batch.id, newDepth);
         const stamp = await postageStamp.batches(batch.id);
+        expect(stamp.lastUpdatedBlockNumber).to.equal((await tx.wait()).blockNumber);
+        expect(stamp.bucketDepth).to.equal(batch.bucketDepth);
         expect(stamp.owner).to.equal(stamper);
         expect(stamp.depth).to.equal(newDepth);
         expect(stamp.immutableFlag).to.equal(batch.immutable);

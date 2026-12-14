@@ -61,10 +61,10 @@ contract PostageStamp is AccessControl, Pausable {
         uint8 bucketDepth;
         // Whether this batch is immutable.
         bool immutableFlag;
+        // Packed with the owner, depths and flag.
+        uint64 lastUpdatedBlockNumber;
         // Normalised balance per chunk.
         uint256 normalisedBalance;
-        // When was this batch last updated
-        uint256 lastUpdatedBlockNumber;
     }
 
     struct ImportBatch {
@@ -252,8 +252,8 @@ contract PostageStamp is AccessControl, Pausable {
             depth: _depth,
             bucketDepth: _bucketDepth,
             immutableFlag: _immutable,
-            normalisedBalance: normalisedBalance,
-            lastUpdatedBlockNumber: block.number
+            lastUpdatedBlockNumber: SafeCast.toUint64(block.number),
+            normalisedBalance: normalisedBalance
         });
 
         emit BatchCreated(_batchId, totalAmount, normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
@@ -360,7 +360,7 @@ contract PostageStamp is AccessControl, Pausable {
         settle();
         expiry.update(batch.normalisedBalance, 1 << batch.depth, false);
         batchData[_batchId].depth = _newDepth;
-        batchData[_batchId].lastUpdatedBlockNumber = block.number;
+        batchData[_batchId].lastUpdatedBlockNumber = SafeCast.toUint64(block.number);
 
         batch.normalisedBalance = currentTotalOutPayment() + newRemainingBalance;
         batchData[_batchId].normalisedBalance = batch.normalisedBalance;
