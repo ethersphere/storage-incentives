@@ -142,6 +142,7 @@ contract EchidnaPostageStampHarness {
     address internal pendingWithdrawBeneficiary;
     uint256 internal pendingWithdrawBeneficiaryBalBefore;
     uint256 internal pendingWithdrawExpectedAmount;
+    uint256 internal pendingOpenPot;
     uint256 internal pendingWithdrawStampBalBefore;
 
     // Temporary inputs to reduce stack pressure in helpers.
@@ -201,8 +202,8 @@ contract EchidnaPostageStampHarness {
         bool immutableFlag
     ) external {
         _clearPending();
-        // Normalize expiry so createBatch's internal expireLimited() doesn't unexpectedly mutate other batches.
-        stamp.expireLimited(type(uint256).max);
+        // Normalize expiry so createBatch's internal settle() doesn't unexpectedly mutate other batches.
+        stamp.settle();
         tmpNonce = nonce;
         tmpImmutable = immutableFlag;
         _createBatchInternal(actorId, initialPerChunk, depthRaw);
@@ -271,8 +272,8 @@ contract EchidnaPostageStampHarness {
             return;
         }
 
-        // Normalize state to avoid this call also expiring unrelated batches (it calls expireLimited internally).
-        stamp.expireLimited(type(uint256).max);
+        // Normalize state to avoid this call also expiring unrelated batches (it calls settle internally).
+        stamp.settle();
 
         uint8 oldDepth = stamp.batchDepth(batchId);
         if (oldDepth == 0) {
@@ -335,7 +336,7 @@ contract EchidnaPostageStampHarness {
 
     function act_expireAll() external {
         _clearPending();
-        stamp.expireLimited(type(uint256).max);
+        stamp.settle();
         pendingExpireAll = true;
         _observePot(false);
     }
@@ -346,6 +347,7 @@ contract EchidnaPostageStampHarness {
         if (beneficiary == address(0)) beneficiary = address(0xBEEF);
 
         uint256 amount = stamp.totalPot();
+        pendingOpenPot = stamp.pot() - amount;
         uint256 balBefore = token.balanceOf(beneficiary);
         uint256 stampBalBefore = token.balanceOf(address(stamp));
 
@@ -452,7 +454,7 @@ contract EchidnaPostageStampHarness {
 
     function echidna_expireAll_clears_expired_batches() external view returns (bool) {
         if (!pendingExpireAll) return true;
-        return !stamp.expiredBatchesExist();
+        return stamp.lastExpiryBalance() == stamp.currentTotalOutPayment();
     }
 
     function echidna_setPrice_postconditions_hold() external view returns (bool) {
@@ -468,7 +470,7 @@ contract EchidnaPostageStampHarness {
 
     function echidna_withdraw_postconditions_hold() external view returns (bool) {
         if (!pendingWithdraw) return true;
-        if (stamp.pot() != 0) return false;
+        if (stamp.pot() != pendingOpenPot) return false;
         if (
             token.balanceOf(pendingWithdrawBeneficiary) !=
             pendingWithdrawBeneficiaryBalBefore + pendingWithdrawExpectedAmount
@@ -574,7 +576,7 @@ contract EchidnaPostageStampHarness {
         uint256 prev = lastPotObserved;
         uint256 nowPot = stamp.pot();
         if (nowPot < prev) {
-            if (!(withdrew && nowPot == 0 && prev > 0)) potDecreasedUnexpectedly = true;
+            if (!withdrew) potDecreasedUnexpectedly = true;
         }
         lastPotObserved = nowPot;
     }

@@ -35,7 +35,7 @@ Users purchase postage stamps to store data on Swarm:
 User → PostageStamp.createBatch()
   ├─ Calculate initial balance per chunk
   ├─ Normalize balance with current price
-  ├─ Store batch in order statistics tree
+  ├─ Index the batch by normalized balance
   └─ Track valid chunk capacity
 ```
 
@@ -83,7 +83,7 @@ Redistribution → PriceOracle.adjustPrice(redundancy)
   ├─ Calculate redundancy count from reveals
   ├─ Adjust price based on target vs actual
   ├─ Update PostageStamp price
-  └─ Pot accumulates from expired batches
+  └─ Close elapsed rounds before applying the new rate
 ```
 
 **Key Mechanism**: Price increases when redundancy < target, decreases when redundancy > target.
@@ -94,8 +94,8 @@ Redistribution → PriceOracle.adjustPrice(redundancy)
 
 - **Initial Balance**: Paid upfront when creating batch
 - **Normalized Balance**: Per-chunk storage cost accumulated over time
-- **Valid Chunk Count**: Current capacity of valid batches
-- **Pot**: Accumulated funds from expired batches
+- **Valid Chunk Count**: Live capacity at the last settlement
+- **Pot**: Accrued storage fees
 
 **Expiration Formula**:
 ```
@@ -117,7 +117,7 @@ remainingBalance = normalisedBalance - currentTotalOutPayment()
 ### Redistribution Economics
 
 - **Round Length**: 152 blocks (~12.7 minutes at 5s/block)
-- **Pot Source**: Expired batches accumulate funds
+- **Pot Source**: Storage fees through the last completed round
 - **Winner Selection**: Stochastic selection weighted by stake density
 - **Truth Selection**: Median reveal (by stake density) for consensus
 
@@ -158,23 +158,9 @@ All contracts (except Token) implement pausable functionality for emergency situ
 
 ## Key Algorithms
 
-### Batch Expiration Algorithm
+### Batch settlement
 
-```solidity
-function expireLimited(uint256 limit) {
-    for (each batch in ascending balance order) {
-        if (batch.balance <= currentTotalOutPayment) {
-            // Batch expired
-            pot += batchSize * (balance - lastExpiryBalance)
-            validChunkCount -= batchSize
-            delete batch
-        } else {
-            break
-        }
-    }
-    pot += validChunkCount * (currentTotalOutPayment - lastExpiryBalance)
-}
-```
+[PostageStamp](POSTAGE_STAMP.md) settles storage fees at 152-block round boundaries. A claim pays all completed rounds since the previous withdrawal. Individual batches expire as soon as cumulative outpayment reaches their normalized balance.
 
 ### Truth Selection Algorithm
 
@@ -212,14 +198,10 @@ function winnerSelection() {
 
 For large migrations, use `copyBatchBulk()` which can process 60-90 batches per transaction, with automatic error handling for failed imports.
 
-### Limited Expiration
-
-The `expireLimited()` function allows capping gas usage when many batches expire, preventing block gas limit issues.
-
 ### State Variables
 
 - Uses `unchecked` blocks for safe arithmetic
-- Leverages order statistics tree for O(log n) batch management
+- Drops expired subtrees in one pass over the balance index
 - Minimal storage writes in hot paths
 
 ## Upgrade Path
