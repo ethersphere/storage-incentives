@@ -3,6 +3,7 @@ pragma solidity ^0.8.19;
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/security/Pausable.sol";
+import "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import "./Expiry.sol";
 
 /// Batches expire when cumulative expenditure per chunk reaches their
@@ -38,7 +39,7 @@ contract PostageStamp is AccessControl, Pausable {
     uint256 public pot;
     uint256 public lastExpiryBalance;
     uint256 private claimable;
-    uint256 private roundStart;
+    uint64 private roundStart;
 
     // Price from the last update.
     uint64 public lastPrice;
@@ -384,7 +385,7 @@ contract PostageStamp is AccessControl, Pausable {
         }
 
         lastPrice = uint64(_price);
-        lastUpdatedBlock = uint64(block.number);
+        lastUpdatedBlock = SafeCast.toUint64(block.number);
 
         emit PriceUpdate(_price);
     }
@@ -402,7 +403,7 @@ contract PostageStamp is AccessControl, Pausable {
     function _closeRounds() private {
         uint256 start = block.number - (block.number % ROUND_LENGTH);
         if (start == roundStart) return;
-        roundStart = start;
+        roundStart = SafeCast.toUint64(start);
         _charge(currentTotalOutPayment() - (block.number - start) * lastPrice);
         claimable = pot;
     }
