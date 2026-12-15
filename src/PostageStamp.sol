@@ -107,10 +107,10 @@ contract PostageStamp is AccessControl, Pausable {
         // If the batch entered the current bucket: outpayment at entry minus the start of the bucket, else 0.
         // Packed in the first slot with the fields above.
         uint24 entryOffset;
+        // When was this batch last updated. The last 6 bytes of the first slot; enough for 2^48 blocks.
+        uint48 lastUpdatedBlockNumber;
         // Normalised balance per chunk.
         uint256 normalisedBalance;
-        // When was this batch last updated
-        uint256 lastUpdatedBlockNumber;
     }
 
     struct ImportBatch {
@@ -395,7 +395,7 @@ contract PostageStamp is AccessControl, Pausable {
 
         batchData[_batchId].depth = _newDepth;
         batchData[_batchId].entryOffset = offset;
-        batchData[_batchId].lastUpdatedBlockNumber = block.number;
+        batchData[_batchId].lastUpdatedBlockNumber = uint48(block.number);
         batchData[_batchId].normalisedBalance = batch.normalisedBalance;
 
         emit BatchDepthIncrease(_batchId, _newDepth, batch.normalisedBalance);
@@ -634,8 +634,8 @@ contract PostageStamp is AccessControl, Pausable {
             bucketDepth: _bucketDepth,
             immutableFlag: _immutable,
             entryOffset: offset,
-            normalisedBalance: normalisedBalance,
-            lastUpdatedBlockNumber: block.number
+            lastUpdatedBlockNumber: uint48(block.number),
+            normalisedBalance: normalisedBalance
         });
 
         emit BatchCreated(_batchId, _totalAmount, normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
