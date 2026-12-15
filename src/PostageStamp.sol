@@ -16,17 +16,17 @@ import "@openzeppelin/contracts/security/Pausable.sol";
  * The _currentTotalOutPayment_ is calculated using _totalOutPayment_ which is updated during _setPrice_ events so
  * that the applicable per-chunk prices can be charged for the relevant periods of time.
  *
- * Expiry and the pot use bucket sums, not a sorted list of the batches:
- * - The normalised balance scale is split into buckets of BUCKET units. For each bucket the contract keeps the
- *   chunks of the batches whose balance is in the bucket, and what these batches pay in their own bucket.
- * - liveSize is the chunks of the batches in the buckets after the current one. They pay the pot for each unit
- *   of outpayment.
- * - When the outpayment passes the end of a bucket, the batches of that bucket pay the rest of their balance,
- *   and the batches of the next bucket in use leave liveSize. A bitmap finds the next bucket in use.
- * - A purchase, a top-up or a depth increase changes one or two buckets. Nobody pays for the expiry of the
- *   batches of other users.
- * Each batch pays exactly its balance into the pot. The last part of a batch (less than one bucket) reaches the
- * pot when the outpayment passes the end of its bucket, so later than with a sorted list, never earlier.
+ * Expiry and the pot use buckets, not a sorted list of the batches:
+ * - The normalised balance scale is split into buckets of BUCKET units. The contract rounds the normalised balance
+ *   of each batch down to the start of a bucket, and charges the owner only up to there. So all batches of a bucket
+ *   expire at the same outpayment, and the contract keeps only the sum of their chunks.
+ * - validChunkCount is the chunks of all live batches. They pay the pot for each unit of outpayment.
+ * - When the outpayment reaches the start of a bucket, the chunks of that bucket leave validChunkCount. A bitmap
+ *   finds the next bucket in use.
+ * - A purchase, a top-up or a depth increase changes one or two buckets. Its gas does not depend on the number of
+ *   batches.
+ * The pot is always exactly what the valid batches paid. A winner gets the part that they paid up to the start of the
+ * current round (claimablePot). The payments of the open round stay in the pot for the next winner.
  * Expired batches are not deleted. The views (batches, batchOwner, ...) return zero values for an expired batch.
  *
  * The amount of chunks a batch can stamp is determined by the _bucketDepth_. A batch may store a maximum of 2^depth chunks.
@@ -55,34 +55,33 @@ contract PostageStamp is AccessControl, Pausable {
     // Total out payment per chunk, at the blockheight of the last price change.
     uint256 private totalOutPayment;
 
-    // Lottery pot at last update.
+    // What the batches paid up to lastExpiryBalance and no winner got yet. It includes the open round.
     uint256 public pot;
 
-    // The outpayment up to which the pot is computed. Its bucket is the current bucket.
+    // The part of the pot that the next winner gets: the payments up to the start of the current round.
+    uint256 public claimablePot;
+
+    // The outpayment up to which the pot is computed.
     uint256 public lastExpiryBalance;
 
-    // Width of a bucket of the normalised balance scale, in units of outpayment per chunk.
+    // Width of a bucket of the normalised balance scale, in units of outpayment per chunk. The normalised
+    // balance of a batch is always a multiple of it, so a batch expires exactly at the start of a bucket.
     uint256 public constant BUCKET = 1 << 21;
 
-    // Maximum batch depth, so that the chunk sums fit in the bucket fields.
+    // Maximum batch depth, so that the chunk sums cannot overflow.
     uint8 public constant MAX_DEPTH = 64;
 
-    struct Bucket {
-        // Chunks of the batches whose balance is in this bucket.
-        uint96 size;
-        // What these batches pay when the outpayment passes the end of the bucket:
-        // the sum of chunks * (balance - max(start of the bucket, outpayment when the batch entered the bucket)).
-        uint160 credit;
-    }
+    // Number of blocks in a round of Redistribution.
+    uint256 private constant ROUND_LENGTH = 152;
 
-    // Bucket index (normalised balance / BUCKET) to bucket.
-    mapping(uint256 => Bucket) public buckets;
+    // Bucket index (normalised balance / BUCKET) to the chunks of the batches that expire at its start.
+    mapping(uint256 => uint256) public buckets;
 
     // Bit b of word w is set when bucket w * 256 + b is in use.
     mapping(uint256 => uint256) internal bucketBitmap;
 
-    // Chunks of the batches in the buckets after the current one. They pay the pot for each unit of outpayment.
-    uint256 public liveSize;
+    // Combined chunk capacity of the live batches at lastExpiryBalance. They pay the pot for each unit of outpayment.
+    uint256 public validChunkCount;
 
     // Price from the last update.
     uint64 public lastPrice;
@@ -92,6 +91,9 @@ contract PostageStamp is AccessControl, Pausable {
 
     // Block at which the last update occured.
     uint64 public lastUpdatedBlock;
+
+    // First block of the last round whose start the pot update passed.
+    uint64 internal roundStart;
 
     // ----------------------------- Type declarations ------------------------------
 
@@ -104,12 +106,9 @@ contract PostageStamp is AccessControl, Pausable {
         uint8 bucketDepth;
         // Whether this batch is immutable.
         bool immutableFlag;
-        // If the batch entered the current bucket: outpayment at entry minus the start of the bucket, else 0.
-        // Packed in the first slot with the fields above.
-        uint24 entryOffset;
-        // When was this batch last updated. The last 6 bytes of the first slot; enough for 2^48 blocks.
-        uint48 lastUpdatedBlockNumber;
-        // Normalised balance per chunk.
+        // When was this batch last updated. Packed in the first slot with the fields above.
+        uint64 lastUpdatedBlockNumber;
+        // Normalised balance per chunk. A multiple of BUCKET.
         uint256 normalisedBalance;
     }
 
@@ -169,11 +168,12 @@ contract PostageStamp is AccessControl, Pausable {
     error BatchExists(); // Batch already exists
     error InsufficientBalance(); // Insufficient initial balance for 24h minimum validity
     error TransferFailed(); // Failed transfer of BZZ tokens
-    error ZeroBalance(); // NormalisedBalance cannot be zero
+    error ZeroBalance(); // The balance does not reach the start of a bucket
     error AdministratorOnly(); // Only administrator can use copy method
     error BatchDoesNotExist(); // Batch does not exist or has expired
     error BatchExpired(); // Batch already expired
     error BatchTooSmall(); // Batch too small to renew
+    error TopUpTooSmall(); // Top-up is less than one bucket
     error NotBatchOwner(); // Not batch owner
     error DepthNotIncreasing(); // Depth not increasing
     error PriceOracleOnly(); // Only price oracle can set the price
@@ -204,6 +204,7 @@ contract PostageStamp is AccessControl, Pausable {
     /**
      * @notice Create a new batch.
      * @dev At least `_initialBalancePerChunk*2^depth` tokens must be approved in the ERC20 token contract.
+     * The batch expires at the start of a bucket, so the contract charges up to one bucket per chunk less.
      * @param _owner Owner of the new batch.
      * @param _initialBalancePerChunk Initial balance per chunk.
      * @param _depth Initial depth of the new batch.
@@ -235,12 +236,13 @@ contract PostageStamp is AccessControl, Pausable {
             revert InsufficientBalance();
         }
 
-        uint256 totalAmount = _initialBalancePerChunk * (1 << _depth);
+        uint256 normalisedBalance = _bucketStart(_initialBalancePerChunk);
+        uint256 totalAmount = (normalisedBalance - currentTotalOutPayment()) * (1 << _depth);
         if (!ERC20(bzzToken).transferFrom(msg.sender, address(this), totalAmount)) {
             revert TransferFailed();
         }
 
-        _storeBatch(batchId, _owner, _depth, _bucketDepth, _immutable, _initialBalancePerChunk, totalAmount);
+        _storeBatch(batchId, _owner, _depth, _bucketDepth, _immutable, normalisedBalance, totalAmount);
 
         return batchId;
     }
@@ -278,8 +280,9 @@ contract PostageStamp is AccessControl, Pausable {
             revert BatchExists();
         }
 
-        uint256 totalAmount = _initialBalancePerChunk * (1 << _depth);
-        _storeBatch(_batchId, _owner, _depth, _bucketDepth, _immutable, _initialBalancePerChunk, totalAmount);
+        uint256 normalisedBalance = _bucketStart(_initialBalancePerChunk);
+        uint256 totalAmount = (normalisedBalance - currentTotalOutPayment()) * (1 << _depth);
+        _storeBatch(_batchId, _owner, _depth, _bucketDepth, _immutable, normalisedBalance, totalAmount);
     }
 
     /**
@@ -315,6 +318,7 @@ contract PostageStamp is AccessControl, Pausable {
     /**
      * @notice Top up an existing batch.
      * @dev At least `_topupAmountPerChunk*2^depth` tokens must be approved in the ERC20 token contract.
+     * The contract charges only for whole buckets, and rejects a top-up of less than one bucket.
      * @param _batchId The id of an existing batch.
      * @param _topupAmountPerChunk The amount of additional tokens to add per chunk.
      */
@@ -337,6 +341,12 @@ contract PostageStamp is AccessControl, Pausable {
             revert InsufficientBalance();
         }
 
+        // The batch must expire at the start of a bucket: the sender pays only for whole buckets.
+        _topupAmountPerChunk -= _topupAmountPerChunk % BUCKET;
+        if (_topupAmountPerChunk == 0) {
+            revert TopUpTooSmall();
+        }
+
         // per chunk balance multiplied by the batch size in chunks must be transferred from the sender
         uint256 totalAmount = _topupAmountPerChunk * (1 << batch.depth);
         if (!ERC20(bzzToken).transferFrom(msg.sender, address(this), totalAmount)) {
@@ -345,20 +355,18 @@ contract PostageStamp is AccessControl, Pausable {
 
         _account(type(uint256).max);
         uint256 size = uint256(1) << batch.depth;
-        _remove(size, batch.normalisedBalance, batch.entryOffset);
+        _remove(size, batch.normalisedBalance);
         batch.normalisedBalance = batch.normalisedBalance + (_topupAmountPerChunk);
-        uint24 offset = _add(size, batch.normalisedBalance);
+        _add(size, batch.normalisedBalance);
 
         batchData[_batchId].normalisedBalance = batch.normalisedBalance;
-        if (offset != batch.entryOffset) {
-            batchData[_batchId].entryOffset = offset;
-        }
         emit BatchTopUp(_batchId, totalAmount, batch.normalisedBalance);
     }
 
     /**
      * @notice Increase the depth of an existing batch.
-     * @dev Can only be called by the owner of the batch.
+     * @dev Can only be called by the owner of the batch. The new normalised balance is rounded down to the start of
+     * a bucket. The rest, less than one bucket per chunk, stays in the contract and does not enter the pot.
      * @param _batchId the id of an existing batch.
      * @param _newDepth the new (larger than the previous one) depth for this batch.
      */
@@ -389,13 +397,12 @@ contract PostageStamp is AccessControl, Pausable {
         }
 
         _account(type(uint256).max);
-        _remove(uint256(1) << batch.depth, batch.normalisedBalance, batch.entryOffset);
-        batch.normalisedBalance = currentTotalOutPayment() + newRemainingBalance;
-        uint24 offset = _add(uint256(1) << _newDepth, batch.normalisedBalance);
+        _remove(uint256(1) << batch.depth, batch.normalisedBalance);
+        batch.normalisedBalance = _bucketStart(newRemainingBalance);
+        _add(uint256(1) << _newDepth, batch.normalisedBalance);
 
         batchData[_batchId].depth = _newDepth;
-        batchData[_batchId].entryOffset = offset;
-        batchData[_batchId].lastUpdatedBlockNumber = uint48(block.number);
+        batchData[_batchId].lastUpdatedBlockNumber = uint64(block.number);
         batchData[_batchId].normalisedBalance = batch.normalisedBalance;
 
         emit BatchDepthIncrease(_batchId, _newDepth, batch.normalisedBalance);
@@ -410,6 +417,9 @@ contract PostageStamp is AccessControl, Pausable {
         if (!hasRole(PRICE_ORACLE_ROLE, msg.sender)) {
             revert PriceOracleOnly();
         }
+
+        // The old price is valid up to the start of the round, so close the round before the price changes.
+        _closeRound(type(uint256).max);
 
         if (lastPrice != 0) {
             totalOutPayment = currentTotalOutPayment();
@@ -432,7 +442,7 @@ contract PostageStamp is AccessControl, Pausable {
     /**
      * @notice Bring the pot up to date for a limited number of buckets.
      * @dev Can be used if bringing the pot up to date in one call would exceed the block gas limit.
-     * Each bucket in use whose end the outpayment passed counts as one.
+     * Each bucket in use whose start the outpayment passed counts as one.
      * @param limit The maximum number of buckets to close.
      */
     function expireLimited(uint256 limit) public {
@@ -440,17 +450,18 @@ contract PostageStamp is AccessControl, Pausable {
     }
 
     /**
-     * @notice The current pot.
+     * @notice The amount that the next winner gets: what the batches paid up to the start of the current round,
+     * and no winner got yet.
      */
     function totalPot() public returns (uint256) {
         _account(type(uint256).max);
         uint256 balance = ERC20(bzzToken).balanceOf(address(this));
-        return pot < balance ? pot : balance;
+        return claimablePot < balance ? claimablePot : balance;
     }
 
     /**
-     * @notice Withdraw the pot, authorised callers only.
-     * @param beneficiary Recieves the current total pot.
+     * @notice Withdraw the claimable pot, authorised callers only.
+     * @param beneficiary Recieves the claimable pot.
      */
 
     function withdraw(address beneficiary) external {
@@ -464,7 +475,9 @@ contract PostageStamp is AccessControl, Pausable {
         }
 
         emit PotWithdrawn(beneficiary, totalAmount);
-        pot = 0;
+        // The payments of the open round stay in the pot.
+        pot -= claimablePot;
+        claimablePot = 0;
     }
 
     /**
@@ -529,19 +542,11 @@ contract PostageStamp is AccessControl, Pausable {
     }
 
     /**
-     * @notice Combined chunk capacity of the batches in the current bucket and in the later buckets,
-     * at the last pot update. It includes the expired batches of the current bucket.
-     */
-    function validChunkCount() public view returns (uint256) {
-        return liveSize + buckets[lastExpiryBalance / BUCKET].size;
-    }
-
-    /**
-     * @notice Indicates whether the pot update must close buckets of expired batches.
+     * @notice Indicates whether batches expired since the last pot update.
      */
     function expiredBatchesExist() public view returns (bool) {
-        uint256 target = currentTotalOutPayment() / BUCKET;
-        return _nextBucket(lastExpiryBalance / BUCKET, target) < target;
+        uint256 end = currentTotalOutPayment() / BUCKET + 1;
+        return _nextBucket(lastExpiryBalance / BUCKET + 1, end) < end;
     }
 
     /**
@@ -606,87 +611,116 @@ contract PostageStamp is AccessControl, Pausable {
         return batch.owner != address(0) && batch.normalisedBalance > currentTotalOutPayment();
     }
 
+    /**
+     * @dev The normalised balance of a batch that gets `_balancePerChunk` now: the start of the last bucket that
+     * the balance reaches. So the batch pays the pot only for whole buckets, and nothing of it is late.
+     */
+    function _bucketStart(uint256 _balancePerChunk) internal view returns (uint256 normalisedBalance) {
+        normalisedBalance = currentTotalOutPayment() + _balancePerChunk;
+        normalisedBalance -= normalisedBalance % BUCKET;
+        if (normalisedBalance <= currentTotalOutPayment()) {
+            revert ZeroBalance();
+        }
+    }
+
     function _storeBatch(
         bytes32 _batchId,
         address _owner,
         uint8 _depth,
         uint8 _bucketDepth,
         bool _immutable,
-        uint256 _initialBalancePerChunk,
+        uint256 _normalisedBalance,
         uint256 _totalAmount
     ) internal {
         if (_depth > MAX_DEPTH) {
             revert InvalidDepth();
         }
 
-        uint256 normalisedBalance = currentTotalOutPayment() + (_initialBalancePerChunk);
-        if (normalisedBalance == 0) {
-            revert ZeroBalance();
-        }
-
+        // This also removes the chunks of an expired batch with the same id.
         _account(type(uint256).max);
-        uint24 offset = _add(uint256(1) << _depth, normalisedBalance);
+        _add(uint256(1) << _depth, _normalisedBalance);
 
-        // An expired batch with the same id is overwritten. Its chunks stay in its bucket until the bucket ends.
         batchData[_batchId] = Batch({
             owner: _owner,
             depth: _depth,
             bucketDepth: _bucketDepth,
             immutableFlag: _immutable,
-            entryOffset: offset,
-            lastUpdatedBlockNumber: uint48(block.number),
-            normalisedBalance: normalisedBalance
+            lastUpdatedBlockNumber: uint64(block.number),
+            normalisedBalance: _normalisedBalance
         });
 
-        emit BatchCreated(_batchId, _totalAmount, normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
+        emit BatchCreated(_batchId, _totalAmount, _normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
     }
 
     // ----------------------------- Pot accounting ------------------------------
 
     /**
-     * @dev Add to the pot what the batches pay while the outpayment goes from lastExpiryBalance to the current
-     * outpayment. Close at most `limit` buckets. If the limit stops it, lastExpiryBalance stays at the start
-     * of the next bucket in use.
+     * @dev Bring the pot up to date: first up to the start of the current round, then up to this block.
+     * Close at most `limit` buckets.
      */
     function _account(uint256 limit) internal {
-        uint256 o = currentTotalOutPayment();
-        uint256 acc = lastExpiryBalance;
-        if (o <= acc) {
-            return;
+        uint256 closed = _closeRound(limit);
+        if (roundStart == _currentRoundStart()) {
+            _charge(currentTotalOutPayment(), limit - closed);
         }
-        uint256 cur = acc / BUCKET;
-        uint256 target = o / BUCKET;
-        uint256 live = liveSize;
-        uint256 _pot = pot;
-        uint256 closed;
-        while (cur < target) {
+    }
+
+    function _currentRoundStart() internal view returns (uint256) {
+        return block.number - (block.number % ROUND_LENGTH);
+    }
+
+    /**
+     * @dev At the first update in a round, charge the batches up to the start of the round. The pot is then what
+     * the batches paid in the completed rounds, and the next winner gets it. The price did not change since the
+     * start of the round, because setPrice calls this function first.
+     */
+    function _closeRound(uint256 limit) internal returns (uint256 closed) {
+        uint256 start = _currentRoundStart();
+        if (roundStart == start) {
+            return 0;
+        }
+        uint256 outPayment = currentTotalOutPayment() - (block.number - start) * lastPrice;
+        closed = _charge(outPayment, limit);
+        // If the limit stopped the charge, the next update continues it.
+        if (lastExpiryBalance == outPayment) {
+            roundStart = uint64(start);
+            claimablePot = pot;
+        }
+    }
+
+    /**
+     * @dev Add to the pot what the batches pay while the outpayment goes from lastExpiryBalance to `to`. Close at
+     * most `limit` buckets. If the limit stops it, lastExpiryBalance stays at the start of the last closed bucket.
+     * Returns the number of closed buckets.
+     */
+    function _charge(uint256 to, uint256 limit) internal returns (uint256 closed) {
+        uint256 from = lastExpiryBalance;
+        if (to <= from) {
+            return 0;
+        }
+        uint256 end = to / BUCKET + 1;
+        uint256 live = validChunkCount;
+        uint256 paid;
+        uint256 b = _nextBucket(from / BUCKET + 1, end);
+        while (b < end) {
             if (closed == limit) {
-                o = acc;
+                to = from;
                 break;
             }
-            // The current bucket ends: the later batches pay up to its end, and its own batches pay the
-            // rest of their balance.
-            uint256 end = (cur + 1) * BUCKET;
-            _pot += live * (end - acc);
-            Bucket memory b = buckets[cur];
-            if (b.size != 0) {
-                _pot += b.credit;
-                delete buckets[cur];
-                bucketBitmap[cur >> 8] &= ~(uint256(1) << (cur & 255));
-            }
+            // All live batches pay up to the start of bucket b. There, the batches of bucket b expire.
+            paid += live * (b * BUCKET - from);
+            from = b * BUCKET;
+            live -= buckets[b];
+            delete buckets[b];
+            bucketBitmap[b >> 8] &= ~(uint256(1) << (b & 255));
             unchecked {
                 ++closed;
             }
-            // Go to the next bucket in use (or to the target). Its batches stop paying at its start.
-            cur = _nextBucket(cur + 1, target);
-            acc = cur * BUCKET;
-            _pot += live * (acc - end);
-            live -= buckets[cur].size;
+            b = _nextBucket(b + 1, end);
         }
-        _pot += live * (o - acc);
-        lastExpiryBalance = o;
-        liveSize = live;
-        pot = _pot;
+        pot += paid + live * (to - from);
+        lastExpiryBalance = to;
+        validChunkCount = live;
     }
 
     /// @dev The first bucket in use in [from, to), or `to`.
@@ -711,49 +745,21 @@ contract PostageStamp is AccessControl, Pausable {
         return to;
     }
 
-    /**
-     * @dev A batch with `size` chunks gets the balance `balance`. Call `_account` first, so that
-     * lastExpiryBalance is the current outpayment and `balance` is not less than it.
-     * Returns the entry offset of the batch in its bucket.
-     */
-    function _add(uint256 size, uint256 balance) internal returns (uint24 offset) {
-        uint256 acc = lastExpiryBalance;
+    /// @dev A live batch with `size` chunks gets the normalised balance `balance`. Call `_account` first.
+    function _add(uint256 size, uint256 balance) internal {
         uint256 b = balance / BUCKET;
-        uint256 start = b * BUCKET;
-        Bucket storage bucket = buckets[b];
-        if (start > acc) {
-            // A later bucket: the batch pays for each unit of outpayment until the start of its bucket.
-            liveSize += size;
-        } else {
-            // The current bucket: the batch pays nothing until the end of the bucket, and then its
-            // balance from now.
-            offset = uint24(acc - start);
-        }
-        bucket.size += uint96(size);
-        bucket.credit += uint160(size * (balance - start - offset));
+        validChunkCount += size;
+        buckets[b] += size;
         bucketBitmap[b >> 8] |= uint256(1) << (b & 255);
     }
 
-    /**
-     * @dev A live batch with `size` chunks leaves the balance `balance` (top-up, depth increase). Call
-     * `_account` first.
-     */
-    function _remove(uint256 size, uint256 balance, uint24 offset) internal {
-        uint256 acc = lastExpiryBalance;
+    /// @dev A live batch with `size` chunks leaves the normalised balance `balance`. Call `_account` first.
+    function _remove(uint256 size, uint256 balance) internal {
         uint256 b = balance / BUCKET;
-        uint256 start = b * BUCKET;
-        Bucket storage bucket = buckets[b];
-        bucket.size -= uint96(size);
-        bucket.credit -= uint160(size * (balance - start - offset));
-        if (bucket.size == 0) {
+        validChunkCount -= size;
+        buckets[b] -= size;
+        if (buckets[b] == 0) {
             bucketBitmap[b >> 8] &= ~(uint256(1) << (b & 255));
-        }
-        if (start > acc) {
-            liveSize -= size;
-        } else {
-            // The batch is in the current bucket: it stopped paying at the start of the bucket, or it
-            // entered the bucket at start + offset. It pays now for the part of the bucket that is over.
-            pot += size * (acc - start - offset);
         }
     }
 }

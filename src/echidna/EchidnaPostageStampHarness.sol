@@ -143,6 +143,7 @@ contract EchidnaPostageStampHarness {
     uint256 internal pendingWithdrawBeneficiaryBalBefore;
     uint256 internal pendingWithdrawExpectedAmount;
     uint256 internal pendingWithdrawStampBalBefore;
+    uint256 internal pendingWithdrawOpenRound;
 
     // Temporary inputs to reduce stack pressure in helpers.
     bytes32 internal tmpNonce;
@@ -176,6 +177,9 @@ contract EchidnaPostageStampHarness {
         stamp.grantRole(stamp.PRICE_ORACLE_ROLE(), address(oracleActor));
         stamp.grantRole(stamp.REDISTRIBUTOR_ROLE(), address(redistributorActor));
         stamp.grantRole(stamp.PAUSER_ROLE(), address(pauserActor));
+
+        // A short validity, so that batches expire inside one sequence.
+        stamp.setMinimumValidityBlocks(100);
 
         lastPotObserved = stamp.pot();
     }
@@ -234,10 +238,12 @@ contract EchidnaPostageStampHarness {
 
         uint256 tokenBefore = token.balanceOf(address(stamp));
         uint256 normBefore = stamp.batchNormalisedBalance(batchId);
-        uint256 totalAmount = perChunk * (1 << depth);
 
         bool ok = a.topUp(batchId, perChunk);
         if (!ok) return;
+        // The contract charges only for whole buckets.
+        perChunk = _roundDown(perChunk);
+        uint256 totalAmount = perChunk * (1 << depth);
         _checkNonInterference();
 
         pendingTopUp = true;
@@ -294,7 +300,7 @@ contract EchidnaPostageStampHarness {
         uint256 ctopBefore = stamp.currentTotalOutPayment();
         uint256 remainingBefore = stamp.remainingBalance(batchId);
         uint8 depthChange = newDepth - oldDepth;
-        uint256 expectedNormalisedAfter = ctopBefore + (remainingBefore / (1 << depthChange));
+        uint256 expectedNormalisedAfter = _roundDown(ctopBefore + (remainingBefore / (1 << depthChange)));
 
         _armNonInterference(batchIndex, batchId);
 
@@ -316,7 +322,8 @@ contract EchidnaPostageStampHarness {
         _observePot(false);
     }
 
-    function act_oracle_setPrice(uint256 price) external {
+    // PriceOracle sends uint32 prices.
+    function act_oracle_setPrice(uint32 price) external {
         _clearPending();
         bool ok = oracleActor.trySetPrice(price);
         if (!ok) {
@@ -346,6 +353,7 @@ contract EchidnaPostageStampHarness {
         if (beneficiary == address(0)) beneficiary = address(0xBEEF);
 
         uint256 amount = stamp.totalPot();
+        uint256 openRound = stamp.pot() - stamp.claimablePot();
         uint256 balBefore = token.balanceOf(beneficiary);
         uint256 stampBalBefore = token.balanceOf(address(stamp));
 
@@ -360,6 +368,7 @@ contract EchidnaPostageStampHarness {
         pendingWithdrawBeneficiaryBalBefore = balBefore;
         pendingWithdrawStampBalBefore = stampBalBefore;
         pendingWithdrawExpectedAmount = amount;
+        pendingWithdrawOpenRound = openRound;
         _observePot(true);
     }
 
@@ -426,7 +435,7 @@ contract EchidnaPostageStampHarness {
         if (stamp.batchBucketDepth(pendingBatchId) != pendingCreateBucketDepth) return false;
         if (stamp.batchImmutableFlag(pendingBatchId) != pendingCreateImmutable) return false;
 
-        // Normalised balance is computed as currentTotalOutPayment + perChunk at creation time.
+        // Normalised balance is currentTotalOutPayment + perChunk at creation time, rounded down to a bucket.
         if (stamp.batchNormalisedBalance(pendingBatchId) != pendingCreateNormalisedExpected) return false;
         return true;
     }
@@ -468,7 +477,9 @@ contract EchidnaPostageStampHarness {
 
     function echidna_withdraw_postconditions_hold() external view returns (bool) {
         if (!pendingWithdraw) return true;
-        if (stamp.pot() != 0) return false;
+        // The payments of the open round stay in the pot for the next winner.
+        if (stamp.pot() != pendingWithdrawOpenRound) return false;
+        if (stamp.claimablePot() != 0) return false;
         if (
             token.balanceOf(pendingWithdrawBeneficiary) !=
             pendingWithdrawBeneficiaryBalBefore + pendingWithdrawExpectedAmount
@@ -476,9 +487,37 @@ contract EchidnaPostageStampHarness {
         return token.balanceOf(address(stamp)) == pendingWithdrawStampBalBefore - pendingWithdrawExpectedAmount;
     }
 
+    function echidna_pot_is_covered() external view returns (bool) {
+        return stamp.claimablePot() <= stamp.pot() && stamp.pot() <= token.balanceOf(address(stamp));
+    }
+
+    function echidna_batches_end_at_a_bucket() external view returns (bool) {
+        for (uint256 i = 0; i < MAX_TRACKED; i++) {
+            if (stamp.batchNormalisedBalance(tracked[i]) % stamp.BUCKET() != 0) return false;
+        }
+        return true;
+    }
+
+    /// @dev After an expiry, validChunkCount is exactly the chunks of the live batches.
+    function echidna_validChunkCount_is_the_live_chunks() external view returns (bool) {
+        if (!pendingExpireAll || trackedCount > MAX_TRACKED) return true;
+        uint256 chunks;
+        for (uint256 i = 0; i < trackedCount; i++) {
+            // An expired batch id can be created again: count it once.
+            bool seen;
+            for (uint256 j = 0; j < i; j++) if (tracked[j] == tracked[i]) seen = true;
+            if (!seen && stamp.batchOwner(tracked[i]) != address(0)) chunks += 1 << stamp.batchDepth(tracked[i]);
+        }
+        return stamp.validChunkCount() == chunks;
+    }
+
     // -----------------------------
     // Helpers
     // -----------------------------
+
+    function _roundDown(uint256 balance) internal view returns (uint256) {
+        return balance - (balance % stamp.BUCKET());
+    }
 
     function _actor(uint8 actorId) internal view returns (EchidnaPostageActor) {
         return actors[uint256(actorId) % ACTOR_COUNT];
@@ -526,6 +565,7 @@ contract EchidnaPostageStampHarness {
         pendingWithdrawBeneficiaryBalBefore = 0;
         pendingWithdrawExpectedAmount = 0;
         pendingWithdrawStampBalBefore = 0;
+        pendingWithdrawOpenRound = 0;
     }
 
     function _batchDigest(bytes32 batchId) internal view returns (bytes32) {
@@ -574,7 +614,8 @@ contract EchidnaPostageStampHarness {
         uint256 prev = lastPotObserved;
         uint256 nowPot = stamp.pot();
         if (nowPot < prev) {
-            if (!(withdrew && nowPot == 0 && prev > 0)) potDecreasedUnexpectedly = true;
+            // echidna_withdraw_postconditions_hold checks the new value after a withdrawal.
+            if (!withdrew) potDecreasedUnexpectedly = true;
         }
         lastPotObserved = nowPot;
     }
@@ -596,12 +637,18 @@ contract EchidnaPostageStampHarness {
         uint256 denom = (1 << depth);
         uint256 maxPerChunk = available / denom;
         if (maxPerChunk == 0) return;
+        // Give half of the batches a short life, so that they expire inside the sequence.
+        uint256 shortLife = 2 * stamp.minimumInitialBalancePerChunk() + 4 * stamp.BUCKET();
+        if (uint256(tmpNonce) & 256 != 0 && shortLife < maxPerChunk) maxPerChunk = shortLife;
         uint256 perChunk = (initialPerChunk % maxPerChunk) + 1; // non-zero
 
         // Store pre-call snapshots directly into pending fields (to reduce stack pressure).
         pendingStampTokenBalanceBefore = token.balanceOf(address(stamp));
-        pendingCreateTotalAmount = perChunk * denom;
-        pendingCreateNormalisedExpected = stamp.currentTotalOutPayment() + perChunk;
+        pendingCreateNormalisedExpected = _roundDown(stamp.currentTotalOutPayment() + perChunk);
+        // If the balance does not reach a bucket, the call reverts and nothing is checked.
+        if (pendingCreateNormalisedExpected > stamp.currentTotalOutPayment()) {
+            pendingCreateTotalAmount = (pendingCreateNormalisedExpected - stamp.currentTotalOutPayment()) * denom;
+        }
         pendingCreateDepth = depth;
         pendingCreateBucketDepth = bucketDepth;
         pendingCreateImmutable = tmpImmutable;

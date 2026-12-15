@@ -34,8 +34,8 @@ Users purchase postage stamps to store data on Swarm:
 ```
 User → PostageStamp.createBatch()
   ├─ Calculate initial balance per chunk
-  ├─ Normalize balance with current price
-  ├─ Store batch in order statistics tree
+  ├─ Normalize balance with current price, rounded down to a balance bucket
+  ├─ Add the chunks of the batch to its balance bucket
   └─ Track valid chunk capacity
 ```
 
@@ -83,7 +83,7 @@ Redistribution → PriceOracle.adjustPrice(redundancy)
   ├─ Calculate redundancy count from reveals
   ├─ Adjust price based on target vs actual
   ├─ Update PostageStamp price
-  └─ Pot accumulates from expired batches
+  └─ The live batches pay the pot at the new price
 ```
 
 **Key Mechanism**: Price increases when redundancy < target, decreases when redundancy > target.
@@ -95,7 +95,7 @@ Redistribution → PriceOracle.adjustPrice(redundancy)
 - **Initial Balance**: Paid upfront when creating batch
 - **Normalized Balance**: Per-chunk storage cost accumulated over time
 - **Valid Chunk Count**: Current capacity of valid batches
-- **Pot**: Accumulated funds from expired batches
+- **Pot**: What the live batches paid for the time that passed. A winner gets the part up to the start of the round
 
 **Expiration Formula**:
 ```
@@ -162,17 +162,15 @@ All contracts (except Token) implement pausable functionality for emergency situ
 
 ```solidity
 function expireLimited(uint256 limit) {
-    for (each batch in ascending balance order) {
-        if (batch.balance <= currentTotalOutPayment) {
-            // Batch expired
-            pot += batchSize * (balance - lastExpiryBalance)
-            validChunkCount -= batchSize
-            delete batch
-        } else {
-            break
-        }
+    // All batches of a balance bucket expire at its start
+    for (each balance bucket in use up to currentTotalOutPayment, at most limit) {
+        pot += validChunkCount * (bucketStart - lastExpiryBalance)
+        validChunkCount -= buckets[bucket]
+        lastExpiryBalance = bucketStart
+        delete buckets[bucket]
     }
     pot += validChunkCount * (currentTotalOutPayment - lastExpiryBalance)
+    lastExpiryBalance = currentTotalOutPayment
 }
 ```
 
@@ -219,7 +217,7 @@ The `expireLimited()` function allows capping gas usage when many batches expire
 ### State Variables
 
 - Uses `unchecked` blocks for safe arithmetic
-- Leverages order statistics tree for O(log n) batch management
+- Uses balance buckets, so the gas of a purchase does not depend on the number of batches
 - Minimal storage writes in hot paths
 
 ## Upgrade Path

@@ -9,7 +9,7 @@ The `PostageStamp` contract manages postage stamp batches that users purchase to
 Users buy postage stamps (batches) upfront to pay for future data storage. The contract:
 - Tracks batches with their storage capacity and balance
 - Manages batch expiration based on price accumulation
-- Accumulates expired batch funds into a pot for redistribution
+- Collects the payments of the batches in a pot for redistribution
 - Provides role-based access for price updates and withdrawals
 
 ## Key Concepts
@@ -19,12 +19,13 @@ Users buy postage stamps (batches) upfront to pay for future data storage. The c
 The contract uses a "normalized balance" system to track the actual storage cost accumulated over time:
 
 ```solidity
-normalizedBalance = totalOutPayment + initialBalancePerChunk
+normalizedBalance = roundDown(currentTotalOutPayment() + initialBalancePerChunk)
 ```
 
 - `totalOutPayment`: Accumulated per-chunk cost since contract deployment
 - New batches are credited with current `totalOutPayment` as if they existed since inception
 - When price changes, `totalOutPayment` is updated based on blocks elapsed
+- `roundDown` moves the balance down to the start of a balance bucket. See [Balance Buckets](#balance-buckets)
 
 ### Batch Structure
 
@@ -34,17 +35,33 @@ struct Batch {
     uint8 depth;                      // Total depth (2^depth = max chunks)
     uint8 bucketDepth;               // Bucket depth for addressing
     bool immutableFlag;              // Whether batch can be modified
-    uint256 normalisedBalance;       // Normalized balance per chunk
-    uint256 lastUpdatedBlockNumber;   // Last update timestamp
+    uint64 lastUpdatedBlockNumber;   // Block of the last update
+    uint256 normalisedBalance;       // Normalized balance per chunk, a multiple of BUCKET
 }
 ```
 
-### Order Statistics Tree
+### Balance Buckets
 
-Batches are stored in an ordered tree structure sorted by normalized balance. This enables:
-- Efficient expiration checking (start from lowest balance)
-- O(log n) operations for insert/remove
-- Predictable gas costs for batch lookups
+The contract divides the normalized balance scale into balance buckets. Each balance bucket is `BUCKET = 2^21` units wide. A balance bucket is not the stamp bucket of a batch (`bucketDepth`).
+
+- Each batch expires at the start of a balance bucket. The contract moves the end of a batch down to that point, and the user pays only up to it.
+- For each balance bucket, `buckets(i)` is the number of chunks of the batches that expire at its start.
+- `validChunkCount` is the number of chunks of all live batches. These chunks pay the pot.
+- When the total cost reaches the start of a balance bucket, its chunks leave `validChunkCount`.
+- A bitmap has one bit for each balance bucket. The contract reads it to find the next balance bucket in use.
+
+The gas of a purchase does not depend on the number of batches.
+
+The length of a balance bucket in blocks is `BUCKET / lastPrice`. At a price of 200,000, this is approximately 10 blocks.
+
+### Pot
+
+The pot holds what the batches paid and no winner got yet. It has two parts:
+
+- `claimablePot`: the payments up to the start of the current round. The next winner gets this part. A round is 152 blocks of the `Redistribution` contract.
+- The payments of the current round. They stay in the pot for the winner of a later round.
+
+Thus the reward of a round is exactly what the valid batches paid for the completed rounds since the last claim.
 
 ## Functions
 
@@ -65,6 +82,11 @@ Creates a new postage stamp batch.
 - `_initialBalancePerChunk >= minimumInitialBalancePerChunk()` (24h minimum validity)
 - `_bucketDepth >= minimumBucketDepth && _bucketDepth < _depth`
 - Sufficient ERC20 token approval
+- `_depth <= MAX_DEPTH` (64)
+
+**Effects**:
+- Moves the end of the batch down to the start of a balance bucket
+- Transfers the tokens for the time up to that point. This is less than `_initialBalancePerChunk * 2^_depth` by a maximum of one balance bucket for each chunk
 
 **Returns**: `bytes32 batchId`
 
@@ -84,11 +106,12 @@ Adds more balance to an existing batch.
 - Batch must exist and not be expired
 - Batch depth must be > minimumBucketDepth
 - New total balance must meet minimum validity
+- `_topupAmountPerChunk` must be a minimum of one balance bucket, else the call reverts with `TopUpTooSmall()`
 
 **Effects**:
-- Transfers tokens from caller
+- Transfers tokens from the caller for whole balance buckets only
 - Updates normalized balance
-- Reinserts batch into tree with new balance
+- Moves the chunks of the batch to the new balance bucket
 
 #### increaseDepth()
 Increases the depth (capacity) of a batch.
@@ -106,6 +129,7 @@ Increases the depth (capacity) of a batch.
 **Effects**:
 - Doubles capacity for each additional depth level
 - Redistributes existing balance across new capacity
+- Moves the end of the batch down to the start of a balance bucket. The remainder (less than one balance bucket for each chunk) stays in the contract and does not go to the pot
 
 ### Admin Functions
 
@@ -142,6 +166,8 @@ Updates the price per chunk.
 
 **Logic**:
 ```solidity
+// The old price is valid up to the start of the round
+close the last round
 if (lastPrice != 0) {
     // Account for price accumulation since last update
     totalOutPayment = currentTotalOutPayment()
@@ -152,26 +178,27 @@ lastUpdatedBlock = block.number
 
 ### Expiration Management
 
+A batch expires when `currentTotalOutPayment()` reaches its normalized balance. No transaction is necessary: from that block, `batches(id)` and the other batch views return zero values.
+
 #### expireLimited()
-Reclaims expired batches (called automatically or manually).
+Calculates the pot up to the current block. Each function that changes batches or the pot does this too.
 
 **Parameters**:
-- `limit`: Maximum number of batches to expire (prevents gas limit issues)
+- `limit`: Maximum number of balance buckets to close (prevents gas limit issues)
 
 **Logic**:
-1. Iterate batches in ascending balance order
-2. If `remainingBalance(batch) <= 0`:
-   - Remove chunks from `validChunkCount`
-   - Add to pot: `pot += batchSize * (normalizedBalance - lastExpiryBalance)`
-   - Delete batch
-3. For remaining valid batches:
-   - `pot += validChunkCount * (currentTotalOutPayment - lastExpiryBalance)`
-4. Update `lastExpiryBalance`
+1. Find the next balance bucket in use that the total cost reached.
+2. Add `validChunkCount * (start of the balance bucket - lastExpiryBalance)` to the pot.
+3. Subtract the chunks of the balance bucket from `validChunkCount`, and delete the balance bucket.
+4. Repeat steps 1 to 3 for each balance bucket, or until `limit`.
+5. Add `validChunkCount * (currentTotalOutPayment - lastExpiryBalance)` to the pot.
+
+The first update in a round does these steps up to the start of the round first. Then it copies the pot to `claimablePot`.
 
 ### Pot Withdrawal
 
 #### withdraw()
-Withdraws the accumulated pot to a beneficiary.
+Withdraws the claimable pot to a beneficiary.
 
 **Parameters**:
 - `beneficiary`: Address to receive the funds
@@ -179,7 +206,9 @@ Withdraws the accumulated pot to a beneficiary.
 **Requirements**:
 - Only `REDISTRIBUTOR_ROLE` can call
 
-**Returns**: Transfers current pot amount and resets it to 0
+**Effects**:
+- Transfers `claimablePot` and sets it to 0
+- Keeps the payments of the current round in the pot
 
 ### View Functions
 
@@ -190,10 +219,10 @@ Returns the unused balance per chunk for a batch.
 Returns the total per-chunk cost since contract deployment.
 
 #### totalPot()
-Returns the current pot amount (also calls `expireLimited`).
+Returns the amount that the next winner gets: the payments up to the start of the current round. It also calculates the pot up to the current block.
 
 #### validChunkCount
-Public variable representing total chunks available from all active batches.
+Public variable: the chunks of all live batches at the last pot calculation.
 
 #### minimumInitialBalancePerChunk()
 Returns minimum balance for 24h validity: `minimumValidityBlocks * lastPrice`
@@ -252,8 +281,9 @@ The contract implements `Pausable` from OpenZeppelin:
 
 ## Gas Considerations
 
-- Batch expiration is bounded (`expireLimited()`) to prevent gas limit issues
-- Tree operations are O(log n)
+- `expireLimited()` limits the number of balance buckets in one call to prevent gas limit issues
+- A purchase, a top-up or a depth increase changes one or two balance buckets. The number of batches does not change this gas
+- The contract reads one storage slot for each 256 balance buckets that it passes
 - Bulk imports optimize gas usage (60-90 batches per transaction)
 
 ## Examples
@@ -316,9 +346,10 @@ error BatchExists();                  // Batch ID already exists
 error InsufficientBalance();         // Below minimum balance requirement
 error BatchExpired();                 // Batch has expired
 error BatchTooSmall();                // Depth too small for top-up
+error TopUpTooSmall();                // Top-up is less than one balance bucket
+error ZeroBalance();                  // Balance does not reach the start of a balance bucket
 error NotBatchOwner();                // Caller is not batch owner
 error PriceOracleOnly();              // Only price oracle can set price
-error InsufficienChunkCount();        // Invalid chunk count
 error OnlyRedistributor();            // Only redistributor can withdraw
 error OnlyPauser();                   // Only pauser can pause/unpause
 ```
