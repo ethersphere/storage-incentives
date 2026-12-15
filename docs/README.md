@@ -29,7 +29,7 @@ Manages postage stamp batches that users purchase to store chunks on Swarm.
 **Key Features:**
 - Batch creation with depth and bucket depth
 - Normalized balance tracking per chunk
-- Expiration management via order statistics tree
+- Expiration management with expiry buckets
 - Role-based access control (Price Oracle, Redistributor, Pauser)
 
 ### PriceOracle (`PriceOracle.sol`)

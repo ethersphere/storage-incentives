@@ -32,6 +32,11 @@ async function setPrice(price: number) {
 
 const maxInt256 = 0xffff; //js can't handle the full maxInt256 value
 
+const EXPIRY_BUCKET_WIDTH = 2 ** 21;
+function roundToExpiryBucket(balance: number) {
+  return balance - (balance % EXPIRY_BUCKET_WIDTH);
+}
+
 const errors = {
   remainingBalance: {
     doesNotExist: 'BatchDoesNotExist()',
@@ -43,9 +48,6 @@ const errors = {
     invalidDepth: 'InvalidDepth()',
     alreadyExists: 'BatchExists()',
     paused: 'Pausable: paused',
-  },
-  firstBatchId: {
-    noneExist: 'NoBatchesExist()',
   },
 };
 
@@ -91,7 +93,6 @@ describe('PostageStamp', function () {
     let postageStampStamper: Contract, token: Contract, priceOracle: Contract;
     let batch: Batch;
     let batchSize: number, transferAmount: number;
-    let minimumPrice: number;
     let price0: number;
     let setPrice0Block: number;
 
@@ -99,9 +100,10 @@ describe('PostageStamp', function () {
       await deployments.fixture();
       const postageStamp = await ethers.getContract('PostageStamp', deployer);
       await postageStamp.setMinimumValidityBlocks(0);
-      const priceOracle = await ethers.getContract('PriceOracle');
-      minimumPrice = await priceOracle.minimumPrice();
-      price0 = minimumPrice;
+      // One expiry bucket per block: each balance of a whole number of blocks ends at the start of an expiry bucket,
+      // so the contract does not round it. PostageStampExpiryBuckets.test.ts tests the rounding.
+      expect(await postageStamp.EXPIRY_BUCKET_WIDTH()).to.equal(EXPIRY_BUCKET_WIDTH);
+      price0 = EXPIRY_BUCKET_WIDTH;
 
       const priceOracleRole = await read('PostageStamp', 'PRICE_ORACLE_ROLE');
       await execute('PostageStamp', { from: deployer }, 'grantRole', priceOracleRole, oracle);
@@ -118,7 +120,7 @@ describe('PostageStamp', function () {
 
         batch = {
           nonce: '0x000000000000000000000000000000000000000000000000000000000000abcd',
-          initialPaymentPerChunk: price0 * 10, //good for ten blocks at minimum price
+          initialPaymentPerChunk: price0 * 10, //good for ten blocks
           depth: 17,
           immutable: false,
           bucketDepth: 16,
@@ -211,15 +213,19 @@ describe('PostageStamp', function () {
 
         await postageStampStamper.expireLimited(maxInt256);
 
-        await expect(postageStampStamper.remainingBalance(batch.id)).to.be.revertedWith(
+        // Expired batches are not deleted: the remaining balance stays 0, and batches() hides the batch.
+        expect(await postageStampStamper.remainingBalance(batch.id)).to.be.equal(0);
+        expect(await postageStampStamper.batchOwner(batch.id)).to.be.equal(zeroAddress);
+        await expect(postageStampStamper.remainingBalance(computeBatchId(deployer, batch.nonce))).to.be.revertedWith(
           errors.remainingBalance.doesNotExist
         );
       });
 
-      it('should keep batches ordered by normalisedBalance', async function () {
-        const initialPaymentPerChunk0 = 3300;
-        const initialPaymentPerChunk1 = 1100;
-        const initialPaymentPerChunk2 = 2200;
+      it('should store the normalised balance of each batch', async function () {
+        const initialPaymentPerChunk0 = price0 * 30;
+        const initialPaymentPerChunk1 = price0 * 10;
+        const initialPaymentPerChunk2 = price0 * 20;
+        await mintAndApprove(deployer, stamper, postageStampStamper.address, (price0 * 60 * batchSize).toString());
 
         const nonce0 = '0x0000000000000000000000000000000000000000000000000000000000001234';
         await postageStampStamper.createBatch(
@@ -231,10 +237,10 @@ describe('PostageStamp', function () {
           batch.immutable
         );
         const batch0 = computeBatchId(stamper, nonce0);
-        expect(batch0).equal(await postageStampStamper.firstBatchId());
-
-        const blocksElapsed = (await getBlockNumber()) - setPrice0Block;
-        const expectedNormalisedBalance1 = initialPaymentPerChunk1 + blocksElapsed * price0;
+        const blocksElapsed0 = (await getBlockNumber()) - setPrice0Block;
+        expect(await postageStampStamper.batchNormalisedBalance(batch0)).equal(
+          initialPaymentPerChunk0 + (blocksElapsed0 - 1) * price0
+        );
 
         const nonce1 = '0x0000000000000000000000000000000000000000000000000000000000001235';
         await postageStampStamper.createBatch(
@@ -246,7 +252,10 @@ describe('PostageStamp', function () {
           batch.immutable
         );
         const batch1 = computeBatchId(stamper, nonce1);
-        expect(batch1).equal(await postageStampStamper.firstBatchId());
+        const blocksElapsed1 = (await getBlockNumber()) - setPrice0Block;
+        expect(await postageStampStamper.batchNormalisedBalance(batch1)).equal(
+          initialPaymentPerChunk1 + (blocksElapsed1 - 1) * price0
+        );
         const blocksElapsed2 = (await getBlockNumber()) - setPrice0Block;
 
         const nonce2 = '0x0000000000000000000000000000000000000000000000000000000000001236';
@@ -260,8 +269,6 @@ describe('PostageStamp', function () {
         );
 
         const batch2 = computeBatchId(stamper, nonce2);
-        expect(batch2).equal(await postageStampStamper.firstBatchId());
-        expect(batch1).not.equal(await postageStampStamper.firstBatchId());
 
         const stamp = await postageStampStamper.batches(batch2);
         const expectedNormalisedBalance2 = initialPaymentPerChunk2 + blocksElapsed2 * price0;
@@ -290,7 +297,7 @@ describe('PostageStamp', function () {
         await expect(
           postageStampStamper.createBatch(
             stamper,
-            batch.initialPaymentPerChunk + 1,
+            batch.initialPaymentPerChunk + price0,
             batch.depth,
             batch.bucketDepth,
             batch.nonce,
@@ -359,8 +366,8 @@ describe('PostageStamp', function () {
         ).to.be.revertedWith(errors.createBatch.alreadyExists);
       });
 
-      it('should correctly return if batches are empty', async function () {
-        const initialPaymentPerChunk0 = 2048;
+      it('should hide a batch when it expires', async function () {
+        const initialPaymentPerChunk0 = price0 * 4;
         const blocksElapsed = (await getBlockNumber()) - setPrice0Block;
         const expectedNormalisedBalance = initialPaymentPerChunk0 + blocksElapsed * price0;
 
@@ -379,12 +386,13 @@ describe('PostageStamp', function () {
         expect(stamp[2]).to.equal(batch.bucketDepth);
         expect(stamp[3]).to.equal(batch.immutable);
         expect(stamp[4]).to.equal(expectedNormalisedBalance);
-        expect(await postageStampStamper.isBatchesTreeEmpty()).equal(false);
+        expect(await postageStampStamper.validChunkCount()).equal(2 ** batch.depth);
 
-        mineNBlocks(10);
+        await mineNBlocks(10);
         await postageStampStamper.expireLimited(maxInt256);
 
-        expect(await postageStampStamper.isBatchesTreeEmpty()).equal(true);
+        expect(await postageStampStamper.batchOwner(batch.id)).equal(zeroAddress);
+        expect(await postageStampStamper.remainingBalance(batch.id)).equal(0);
       });
 
       it('should not allow batch creation when paused', async function () {
@@ -429,7 +437,7 @@ describe('PostageStamp', function () {
         expect(stamp[4]).to.equal(expectedNormalisedBalance);
       });
 
-      it('should delete expired batches', async function () {
+      it('should hide expired batches', async function () {
         const initialPaymentPerChunk0 = price0 * 8;
         const initialPaymentPerChunk1 = price0 * 4;
         const initialPaymentPerChunk2 = price0 * 16;
@@ -448,7 +456,7 @@ describe('PostageStamp', function () {
         );
 
         const batch0 = computeBatchId(stamper, nonce0);
-        expect(await postageStampStamper.firstBatchId()).to.equal(batch0);
+        expect(await postageStampStamper.batchOwner(batch0)).to.equal(stamper);
 
         const transferAmount1 = initialPaymentPerChunk1 * 2 ** batch.depth;
         await mintAndApprove(deployer, stamper, postageStampStamper.address, transferAmount1.toString());
@@ -464,7 +472,7 @@ describe('PostageStamp', function () {
         );
 
         const batch1 = computeBatchId(stamper, nonce1);
-        expect(await postageStampStamper.firstBatchId()).to.equal(batch1);
+        expect(await postageStampStamper.batchOwner(batch1)).to.equal(stamper);
 
         const transferAmount2 = initialPaymentPerChunk2 * 2 ** batch.depth;
         await mintAndApprove(deployer, stamper, postageStampStamper.address, transferAmount2.toString());
@@ -480,19 +488,16 @@ describe('PostageStamp', function () {
         );
 
         const batch2 = computeBatchId(stamper, nonce2);
-        expect(await postageStampStamper.firstBatchId()).to.equal(batch1);
-        expect(await postageStampStamper.firstBatchId()).not.to.equal(batch2);
+        expect(await postageStampStamper.batchOwner(batch1)).to.equal(stamper);
+        expect(await postageStampStamper.batchOwner(batch2)).to.equal(stamper);
 
         await mineNBlocks(1);
 
-        expect(await postageStampStamper.firstBatchId()).to.equal(batch1);
-        expect(await postageStampStamper.firstBatchId()).not.to.equal(batch2);
-
         await postageStampStamper.expireLimited(maxInt256);
 
-        expect(batch0).not.equal(await postageStampStamper.firstBatchId());
-        expect(batch1).not.equal(await postageStampStamper.firstBatchId());
-        expect(batch2).equal(await postageStampStamper.firstBatchId());
+        expect(await postageStampStamper.batchOwner(batch0)).to.equal(zeroAddress);
+        expect(await postageStampStamper.batchOwner(batch1)).to.equal(zeroAddress);
+        expect(await postageStampStamper.batchOwner(batch2)).to.equal(stamper);
       });
 
       it('should calculate the correct remaining balances and update the pot', async function () {
@@ -641,7 +646,7 @@ describe('PostageStamp', function () {
         postageStamp = await ethers.getContract('PostageStamp', stamper);
         token = await ethers.getContract('TestToken', deployer);
         priceOracle = await ethers.getContract('PriceOracle', deployer);
-        topupAmountPerChunk = minimumPrice;
+        topupAmountPerChunk = price0;
 
         setPrice0Block = await getBlockNumber();
         await priceOracle.setPrice(price0);
@@ -705,7 +710,7 @@ describe('PostageStamp', function () {
       });
 
       it('should not top up with insufficient funds', async function () {
-        await expect(postageStamp.topUp(batch.id, topupAmountPerChunk + 1)).to.be.revertedWith(
+        await expect(postageStamp.topUp(batch.id, topupAmountPerChunk + price0)).to.be.revertedWith(
           errors.erc20.exceedsBalance
         );
       });
@@ -744,8 +749,8 @@ describe('PostageStamp', function () {
         );
 
         const batch2Id = computeBatchId(stamper, batch2.nonce);
-
-        expect(await postageStamp.firstBatchId()).equal(batch.id);
+        const normalisedBalance0 = await postageStamp.batchNormalisedBalance(batch.id);
+        expect(normalisedBalance0).lt(await postageStamp.batchNormalisedBalance(batch2Id));
 
         const batch0TopUpBlocks = 40;
         const topUpAmountBatch0 = price0 * batch0TopUpBlocks;
@@ -755,7 +760,10 @@ describe('PostageStamp', function () {
 
         await postageStamp.topUp(batch.id, topUpAmountBatch0);
 
-        expect(await postageStamp.firstBatchId()).equal(batch2Id);
+        expect(await postageStamp.batchNormalisedBalance(batch.id)).equal(normalisedBalance0.add(topUpAmountBatch0));
+        expect(await postageStamp.batchNormalisedBalance(batch.id)).gt(
+          await postageStamp.batchNormalisedBalance(batch2Id)
+        );
       });
     });
 
@@ -815,7 +823,7 @@ describe('PostageStamp', function () {
         const remainingBalanceNextBlock = parseInt(await postageStamp.remainingBalance(batch.id)) - price0 * 1;
         const currentTotalOutPaymentNextBlock = parseInt(await postageStamp.currentTotalOutPayment()) + price0 * 1;
         const expectedNormalisedBalanceAfter =
-          currentTotalOutPaymentNextBlock + remainingBalanceNextBlock / 2 ** depthChange;
+          currentTotalOutPaymentNextBlock + roundToExpiryBucket(remainingBalanceNextBlock / 2 ** depthChange);
 
         await expect(postageStamp.increaseDepth(batch.id, newDepth))
           .to.emit(postageStamp, 'BatchDepthIncrease')
@@ -827,7 +835,7 @@ describe('PostageStamp', function () {
         const remainingBalanceNextBlock = parseInt(await postageStamp.remainingBalance(batch.id)) - price0 * 1;
         const currentTotalOutPaymentNextBlock = parseInt(await postageStamp.currentTotalOutPayment()) + price0 * 1;
         const expectedNormalisedBalanceAfter =
-          currentTotalOutPaymentNextBlock + remainingBalanceNextBlock / 2 ** depthChange;
+          currentTotalOutPaymentNextBlock + roundToExpiryBucket(remainingBalanceNextBlock / 2 ** depthChange);
 
         await postageStamp.increaseDepth(batch.id, newDepth);
         const stamp = await postageStamp.batches(batch.id);
@@ -863,13 +871,13 @@ describe('PostageStamp', function () {
       });
 
       it('should compute correct balance if outpayments changed since creation', async function () {
-        const newPrice = 2 * minimumPrice;
-        await priceOracle.setPrice(newPrice);
+        const newPrice = 2 * price0;
+        await setPrice(newPrice);
 
         const remainingBalanceNextBlock = parseInt(await postageStamp.remainingBalance(batch.id)) - newPrice * 1;
         const currentTotalOutPaymentNextBlock = parseInt(await postageStamp.currentTotalOutPayment()) + newPrice * 1;
         const expectedNormalisedBalanceAfter =
-          currentTotalOutPaymentNextBlock + remainingBalanceNextBlock / 2 ** depthChange;
+          currentTotalOutPaymentNextBlock + roundToExpiryBucket(remainingBalanceNextBlock / 2 ** depthChange);
 
         await expect(postageStamp.increaseDepth(batch.id, newDepth))
           .to.emit(postageStamp, 'BatchDepthIncrease')
@@ -901,15 +909,19 @@ describe('PostageStamp', function () {
 
         const batch2Id = computeBatchId(stamper, batch2.nonce);
 
-        expect(await postageStamp.firstBatchId()).equal(batch.id);
+        expect(await postageStamp.batchNormalisedBalance(batch.id)).lt(
+          await postageStamp.batchNormalisedBalance(batch2Id)
+        );
 
         await postageStamp.increaseDepth(batch2Id, batch2NewDepth);
 
-        expect(await postageStamp.firstBatchId()).equal(batch2Id);
+        expect(await postageStamp.batchNormalisedBalance(batch2Id)).lt(
+          await postageStamp.batchNormalisedBalance(batch.id)
+        );
       });
 
-      it('should delete expired batches', async function () {
-        const batch2NewDepth = 24;
+      it('should not increase the depth if the new balance does not reach an expiry bucket', async function () {
+        const batch2NewDepth = 23;
         const batch2NewDepth2 = 36;
         const batch2Blocks = 200;
         const batch2 = {
@@ -934,17 +946,16 @@ describe('PostageStamp', function () {
 
         const batch2Id = computeBatchId(stamper, batch2.nonce);
 
-        expect(await postageStamp.firstBatchId()).equal(batch.id);
-
         await postageStamp.increaseDepth(batch2Id, batch2NewDepth);
 
-        expect(await postageStamp.firstBatchId()).equal(batch2Id);
+        await expect(postageStamp.increaseDepth(batch2Id, batch2NewDepth2)).to.be.revertedWith('ZeroBalance()');
 
-        await postageStamp.increaseDepth(batch2Id, batch2NewDepth2);
-
+        // The batch keeps its depth and expires later.
+        expect(await postageStamp.batchDepth(batch2Id)).equal(batch2NewDepth);
+        await mineNBlocks(3);
         await postageStamp.expireLimited(maxInt256);
-
-        expect(await postageStamp.firstBatchId()).equal(batch.id);
+        expect(await postageStamp.batchOwner(batch2Id)).equal(zeroAddress);
+        expect(await postageStamp.batchOwner(batch.id)).equal(stamper);
       });
     });
 
@@ -1032,7 +1043,7 @@ describe('PostageStamp', function () {
       const initialBatch0Blocks = 10;
       const initialBatch1Blocks = 10;
       const initialBatch2Blocks = 200;
-      let batch1Id: string, batch2Id: string;
+      let batch0Id: string, batch1Id: string, batch2Id: string;
 
       beforeEach(async function () {
         postageStamp = await ethers.getContract('PostageStamp', stamper);
@@ -1050,6 +1061,7 @@ describe('PostageStamp', function () {
 
         batch0Size = 2 ** batch0.depth;
         transferAmount0 = batch0.initialPaymentPerChunk * batch0Size;
+        batch0Id = computeBatchId(stamper, batch0.nonce);
 
         await mintAndApprove(deployer, stamper, postageStamp.address, transferAmount0.toString());
 
@@ -1111,51 +1123,52 @@ describe('PostageStamp', function () {
         );
       });
 
-      it('expire should update the pot and delete expired batches', async function () {
+      it('expire should update the pot and hide expired batches', async function () {
         await mineNBlocks(20);
 
+        expect(await postageStamp.batchOwner(batch0Id)).to.be.equal(zeroAddress);
+        expect(await postageStamp.batchOwner(batch1Id)).to.be.equal(zeroAddress);
+        expect(await postageStamp.batchOwner(batch2Id)).to.be.equal(stamper);
         expect(await postageStamp.expiredBatchesExist()).equal(true);
 
         await postageStamp.expireLimited(maxInt256);
 
         expect(await postageStamp.expiredBatchesExist()).equal(false);
-
-        expect(await postageStamp.firstBatchId()).to.be.equal(batch2Id);
-
-        await postageStamp.expireLimited(maxInt256);
-
-        expect(await postageStamp.firstBatchId()).to.be.equal(batch2Id);
+        expect(await postageStamp.validChunkCount()).to.be.equal(batch2Size);
 
         await mineNBlocks(200);
+        expect(await postageStamp.batchOwner(batch2Id)).to.be.equal(zeroAddress);
 
         await postageStamp.expireLimited(maxInt256);
 
-        await expect(postageStamp.firstBatchId()).to.be.revertedWith(errors.firstBatchId.noneExist);
+        expect(await postageStamp.expiredBatchesExist()).equal(false);
+        expect(await postageStamp.validChunkCount()).to.be.equal(0);
+        expect(await postageStamp.pot()).to.be.equal(transferAmount0 + transferAmount1 + transferAmount2);
       });
 
-      it('expireLimited should update the pot and delete expired batches', async function () {
+      it('expireLimited should close a limited number of expiry buckets', async function () {
         await mineNBlocks(20);
+
+        await postageStamp.expireLimited(0);
+        expect(await postageStamp.validChunkCount()).to.be.equal(batch0Size + batch1Size + batch2Size);
+
+        // batch0 and batch1 expire in different blocks, so they are in different expiry buckets.
         await postageStamp.expireLimited(1);
-
-        expect(await postageStamp.firstBatchId()).to.be.equal(batch1Id);
-
-        await postageStamp.expireLimited(1);
-
-        expect(await postageStamp.firstBatchId()).to.be.equal(batch2Id);
-
-        await postageStamp.expireLimited(maxInt256);
-
-        expect(await postageStamp.firstBatchId()).to.be.equal(batch2Id);
+        expect(await postageStamp.validChunkCount()).to.be.equal(batch1Size + batch2Size);
+        expect(await postageStamp.expiredBatchesExist()).equal(true);
 
         await postageStamp.expireLimited(1);
+        expect(await postageStamp.validChunkCount()).to.be.equal(batch2Size);
 
-        expect(await postageStamp.firstBatchId()).to.be.equal(batch2Id);
+        await postageStamp.expireLimited(1);
+        expect(await postageStamp.expiredBatchesExist()).equal(false);
+        expect(await postageStamp.validChunkCount()).to.be.equal(batch2Size);
 
         await mineNBlocks(200);
-
         await postageStamp.expireLimited(1);
-
-        await expect(postageStamp.firstBatchId()).to.be.revertedWith(errors.firstBatchId.noneExist);
+        await postageStamp.expireLimited(1);
+        expect(await postageStamp.validChunkCount()).to.be.equal(0);
+        expect(await postageStamp.pot()).to.be.equal(transferAmount0 + transferAmount1 + transferAmount2);
       });
     });
 
@@ -1171,7 +1184,7 @@ describe('PostageStamp', function () {
         batch = {
           id: '0x000000000000000000000000000000000000000000000000000000000000abcd',
           nonce: '0x000000000000000000000000000000000000000000000000000000000000abcd',
-          initialPaymentPerChunk: 10240,
+          initialPaymentPerChunk: EXPIRY_BUCKET_WIDTH * 10,
           depth: 17,
           immutable: false,
           bucketDepth: 16,
@@ -1224,31 +1237,51 @@ describe('PostageStamp', function () {
         expect(stamp[4]).to.equal(batch.initialPaymentPerChunk);
       });
 
-      it('should keep batches ordered by normalisedBalance', async function () {
+      it('should store each copied batch', async function () {
         const nonce0 = '0x0000000000000000000000000000000000000000000000000000000000001234';
         const batch0 = computeBatchId(stamper, nonce0);
 
-        await postageStampStamper.copyBatch(stamper, 3300, batch.depth, batch.bucketDepth, batch0, batch.immutable);
-        expect(batch0).equal(await postageStampStamper.firstBatchId());
+        await postageStampStamper.copyBatch(
+          stamper,
+          EXPIRY_BUCKET_WIDTH * 30,
+          batch.depth,
+          batch.bucketDepth,
+          batch0,
+          batch.immutable
+        );
+        expect(await postageStampStamper.batchOwner(batch0)).equal(stamper);
 
         const nonce1 = '0x0000000000000000000000000000000000000000000000000000000000001235';
         const batch1 = computeBatchId(stamper, nonce1);
 
-        await postageStampStamper.copyBatch(stamper, 11, batch.depth, batch.bucketDepth, batch1, batch.immutable);
-        expect(batch1).equal(await postageStampStamper.firstBatchId());
+        await postageStampStamper.copyBatch(
+          stamper,
+          EXPIRY_BUCKET_WIDTH,
+          batch.depth,
+          batch.bucketDepth,
+          batch1,
+          batch.immutable
+        );
+        expect(await postageStampStamper.batchOwner(batch1)).equal(stamper);
 
         const nonce2 = '0x0000000000000000000000000000000000000000000000000000000000001236';
         const batch2 = computeBatchId(stamper, nonce2);
-        await postageStampStamper.copyBatch(stamper, 2200, batch.depth, batch.bucketDepth, batch2, batch.immutable);
-        expect(batch1).equal(await postageStampStamper.firstBatchId());
-        expect(batch2).not.equal(await postageStampStamper.firstBatchId());
+        await postageStampStamper.copyBatch(
+          stamper,
+          EXPIRY_BUCKET_WIDTH * 20,
+          batch.depth,
+          batch.bucketDepth,
+          batch2,
+          batch.immutable
+        );
+        expect(await postageStampStamper.batchOwner(batch2)).equal(stamper);
 
         const stamp = await postageStampStamper.batches(batch1);
         expect(stamp[0]).to.equal(stamper);
         expect(stamp[1]).to.equal(batch.depth);
         expect(stamp[2]).to.equal(batch.bucketDepth);
         expect(stamp[3]).to.equal(batch.immutable);
-        expect(stamp[4]).to.equal(11);
+        expect(stamp[4]).to.equal(EXPIRY_BUCKET_WIDTH);
       });
 
       // it('should transfer the token', async function () {
@@ -1331,14 +1364,21 @@ describe('PostageStamp', function () {
       it('should not allow duplicate batch', async function () {
         await postageStampStamper.copyBatch(
           stamper,
-          1000,
+          EXPIRY_BUCKET_WIDTH,
           batch.depth,
           batch.bucketDepth,
           batch.nonce,
           batch.immutable
         );
         await expect(
-          postageStampStamper.copyBatch(stamper, 1000, batch.depth, batch.bucketDepth, batch.nonce, batch.immutable)
+          postageStampStamper.copyBatch(
+            stamper,
+            EXPIRY_BUCKET_WIDTH,
+            batch.depth,
+            batch.bucketDepth,
+            batch.nonce,
+            batch.immutable
+          )
         ).to.be.revertedWith('BatchExists()');
       });
 
@@ -1363,8 +1403,7 @@ describe('PostageStamp', function () {
         expect(stamp[2]).to.equal(batch.bucketDepth);
         expect(stamp[3]).to.equal(batch.immutable);
         expect(stamp[4]).to.equal(batch.initialPaymentPerChunk);
-        const isEmpty = await postageStampStamper.isBatchesTreeEmpty();
-        expect(isEmpty).equal(false);
+        expect(await postageStampStamper.validChunkCount()).equal(2 ** batch.depth);
       });
 
       it('should not allow batch creation when paused', async function () {
@@ -1376,7 +1415,7 @@ describe('PostageStamp', function () {
       });
 
       it('should include totalOutpayment in the normalised balance', async function () {
-        const price = 100;
+        const price = EXPIRY_BUCKET_WIDTH;
         await setPrice(price);
 
         const currentTotalOutPayment = parseInt(await postageStampStamper.currentTotalOutPayment());
@@ -1408,7 +1447,7 @@ describe('PostageStamp', function () {
       });
 
       it('should include pending totalOutpayment in the normalised balance', async function () {
-        const price = 100;
+        const price = EXPIRY_BUCKET_WIDTH;
         await setPrice(price);
 
         const expectedNormalisedBalance = 3 * price + batch.initialPaymentPerChunk;

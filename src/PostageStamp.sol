@@ -3,31 +3,39 @@ pragma solidity ^0.8.19;
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/security/Pausable.sol";
-import "./OrderStatisticsTree/HitchensOrderStatisticsTreeLib.sol";
 
 /**
  * @title PostageStamp contract
  * @author The Swarm Authors
  * @dev The postage stamp contracts allows users to create and manage postage stamp batches.
- * The current balance for each batch is stored ordered in descending order of normalised balance.
  * Balance is normalised to be per chunk and the total spend since the contract was deployed, i.e. when a batch
  * is bought, its per-chunk balance is supplemented with the current cost of storing one chunk since the beginning of time,
- * as if the batch had existed since the contract's inception. During the _expiry_ process, each of these balances is
- * checked against the _currentTotalOutPayment_, a similarly normalised figure that represents the current cost of
- * storing one chunk since the beginning of time. A batch with a normalised balance less than _currentTotalOutPayment_
- * is treated as expired.
+ * as if the batch had existed since the contract's inception. A batch with a normalised balance less than or equal
+ * to _currentTotalOutPayment_ is expired.
  *
  * The _currentTotalOutPayment_ is calculated using _totalOutPayment_ which is updated during _setPrice_ events so
- * that the applicable per-chunk prices can be charged for the relevant periods of time. This can then be multiplied
- * by the amount of chunks which are allowed to be stamped by each batch to get the actual cost of storage.
+ * that the applicable per-chunk prices can be charged for the relevant periods of time.
+ *
+ * Expiry uses expiry buckets, not a sorted list of the batches. An expiry bucket is not the stamp bucket of a batch
+ * (bucketDepth).
+ * - The normalised balance scale is split into expiry buckets of EXPIRY_BUCKET_WIDTH units. The contract rounds the
+ *   normalised balance of each batch down to the start of an expiry bucket, and charges the owner only up to there.
+ *   So all batches of an expiry bucket expire at the same outpayment, and the contract keeps only the sum of their
+ *   chunks.
+ * - validChunkCount is the chunks of all live batches. They pay the pot for each unit of outpayment, as before. The
+ *   expiry buckets hold no payments.
+ * - When the outpayment reaches the start of an expiry bucket, the chunks of that expiry bucket leave
+ *   validChunkCount. A bitmap finds the next expiry bucket in use.
+ * - A purchase, a top-up or a depth increase changes one or two expiry buckets. Its gas does not depend on the
+ *   number of batches.
+ * The pot is always exactly what the valid batches paid. A winner gets the part that they paid up to the start of the
+ * current round (claimablePot). The payments of the open round stay in the pot for the next winner.
+ * Expired batches are not deleted. The views (batches, batchOwner, ...) return zero values for an expired batch.
  *
  * The amount of chunks a batch can stamp is determined by the _bucketDepth_. A batch may store a maximum of 2^depth chunks.
- * The global figure for the currently allowed chunks is tracked by _validChunkCount_ and updated during batch _expiry_ events.
  */
 
 contract PostageStamp is AccessControl, Pausable {
-    using HitchensOrderStatisticsTreeLib for HitchensOrderStatisticsTreeLib.Tree;
-
     // ----------------------------- State variables ------------------------------
 
     // Address of the ERC20 token this contract references.
@@ -44,22 +52,40 @@ contract PostageStamp is AccessControl, Pausable {
     // Role allowed to withdraw the pot.
     bytes32 public immutable REDISTRIBUTOR_ROLE;
 
-    // Associate every batch id with batch data.
-    mapping(bytes32 => Batch) public batches;
-    // Store every batch id ordered by normalisedBalance.
-    HitchensOrderStatisticsTreeLib.Tree tree;
+    // Associate every batch id with batch data. Read it with batches(), which hides expired batches.
+    mapping(bytes32 => Batch) internal batchData;
 
     // Total out payment per chunk, at the blockheight of the last price change.
     uint256 private totalOutPayment;
 
-    // Combined global chunk capacity of valid batches remaining at the blockheight expire() was last called.
-    uint256 public validChunkCount;
-
-    // Lottery pot at last update.
+    // What the batches paid up to lastExpiryBalance and no winner got yet. It includes the open round.
     uint256 public pot;
 
-    // Normalised balance at the blockheight expire() was last called.
+    // The part of the pot that the next winner gets: the payments up to the start of the current round.
+    uint256 public claimablePot;
+
+    // The outpayment up to which the pot is computed.
     uint256 public lastExpiryBalance;
+
+    // Width of an expiry bucket of the normalised balance scale, in units of outpayment per chunk. The normalised
+    // balance of a batch is always a multiple of it, so a batch expires exactly at the start of an expiry bucket.
+    uint256 public constant EXPIRY_BUCKET_WIDTH = 1 << 21;
+
+    // Maximum batch depth, so that the chunk sums cannot overflow.
+    uint8 public constant MAX_DEPTH = 64;
+
+    // Number of blocks in a round of Redistribution.
+    uint256 private constant ROUND_LENGTH = 152;
+
+    // Expiry bucket index (normalised balance / EXPIRY_BUCKET_WIDTH) to the chunks of the batches that expire at
+    // its start. An expiry bucket holds no payments.
+    mapping(uint256 => uint256) public expiryBuckets;
+
+    // Bit b of word w is set when expiry bucket w * 256 + b is in use.
+    mapping(uint256 => uint256) internal expiryBucketBitmap;
+
+    // Combined chunk capacity of the live batches at lastExpiryBalance. They pay the pot for each unit of outpayment.
+    uint256 public validChunkCount;
 
     // Price from the last update.
     uint64 public lastPrice;
@@ -69,6 +95,9 @@ contract PostageStamp is AccessControl, Pausable {
 
     // Block at which the last update occured.
     uint64 public lastUpdatedBlock;
+
+    // First block of the last round whose start the pot update passed.
+    uint64 internal roundStart;
 
     // ----------------------------- Type declarations ------------------------------
 
@@ -81,10 +110,10 @@ contract PostageStamp is AccessControl, Pausable {
         uint8 bucketDepth;
         // Whether this batch is immutable.
         bool immutableFlag;
-        // Normalised balance per chunk.
+        // When was this batch last updated. Packed in the first slot with the fields above.
+        uint64 lastUpdatedBlockNumber;
+        // Normalised balance per chunk. A multiple of EXPIRY_BUCKET_WIDTH.
         uint256 normalisedBalance;
-        // When was this batch last updated
-        uint256 lastUpdatedBlockNumber;
     }
 
     struct ImportBatch {
@@ -143,17 +172,16 @@ contract PostageStamp is AccessControl, Pausable {
     error BatchExists(); // Batch already exists
     error InsufficientBalance(); // Insufficient initial balance for 24h minimum validity
     error TransferFailed(); // Failed transfer of BZZ tokens
-    error ZeroBalance(); // NormalisedBalance cannot be zero
+    error ZeroBalance(); // The balance does not reach the start of an expiry bucket
     error AdministratorOnly(); // Only administrator can use copy method
     error BatchDoesNotExist(); // Batch does not exist or has expired
     error BatchExpired(); // Batch already expired
     error BatchTooSmall(); // Batch too small to renew
+    error TopUpTooSmall(); // Top-up is less than one expiry bucket
     error NotBatchOwner(); // Not batch owner
     error DepthNotIncreasing(); // Depth not increasing
     error PriceOracleOnly(); // Only price oracle can set the price
-    error InsufficienChunkCount(); // Insufficient valid chunk count
     error TotalOutpaymentDecreased(); // Current total outpayment should never decrease
-    error NoBatchesExist(); // There are no batches
     error OnlyPauser(); // Only Pauser role can pause or unpause contracts
     error OnlyRedistributor(); // Only redistributor role can withdraw from the contract
 
@@ -180,6 +208,8 @@ contract PostageStamp is AccessControl, Pausable {
     /**
      * @notice Create a new batch.
      * @dev At least `_initialBalancePerChunk*2^depth` tokens must be approved in the ERC20 token contract.
+     * The batch expires at the start of an expiry bucket, so the contract charges up to one expiry bucket per chunk
+     * less.
      * @param _owner Owner of the new batch.
      * @param _initialBalancePerChunk Initial balance per chunk.
      * @param _depth Initial depth of the new batch.
@@ -203,7 +233,7 @@ contract PostageStamp is AccessControl, Pausable {
         }
 
         bytes32 batchId = keccak256(abi.encode(msg.sender, _nonce));
-        if (batches[batchId].owner != address(0)) {
+        if (_isAlive(batchData[batchId])) {
             revert BatchExists();
         }
 
@@ -211,31 +241,13 @@ contract PostageStamp is AccessControl, Pausable {
             revert InsufficientBalance();
         }
 
-        uint256 totalAmount = _initialBalancePerChunk * (1 << _depth);
+        uint256 normalisedBalance = _expiryBucketStart(_initialBalancePerChunk);
+        uint256 totalAmount = (normalisedBalance - currentTotalOutPayment()) * (1 << _depth);
         if (!ERC20(bzzToken).transferFrom(msg.sender, address(this), totalAmount)) {
             revert TransferFailed();
         }
 
-        uint256 normalisedBalance = currentTotalOutPayment() + (_initialBalancePerChunk);
-        if (normalisedBalance == 0) {
-            revert ZeroBalance();
-        }
-
-        expireLimited(type(uint256).max);
-        validChunkCount += 1 << _depth;
-
-        batches[batchId] = Batch({
-            owner: _owner,
-            depth: _depth,
-            bucketDepth: _bucketDepth,
-            immutableFlag: _immutable,
-            normalisedBalance: normalisedBalance,
-            lastUpdatedBlockNumber: block.number
-        });
-
-        tree.insert(batchId, normalisedBalance);
-
-        emit BatchCreated(batchId, totalAmount, normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
+        _storeBatch(batchId, _owner, _depth, _bucketDepth, _immutable, normalisedBalance, totalAmount);
 
         return batchId;
     }
@@ -269,33 +281,13 @@ contract PostageStamp is AccessControl, Pausable {
             revert InvalidDepth();
         }
 
-        if (batches[_batchId].owner != address(0)) {
+        if (_isAlive(batchData[_batchId])) {
             revert BatchExists();
         }
 
-        uint256 totalAmount = _initialBalancePerChunk * (1 << _depth);
-        uint256 normalisedBalance = currentTotalOutPayment() + (_initialBalancePerChunk);
-        if (normalisedBalance == 0) {
-            revert ZeroBalance();
-        }
-
-        //update validChunkCount to remove currently expired batches
-        expireLimited(type(uint256).max);
-
-        validChunkCount += 1 << _depth;
-
-        batches[_batchId] = Batch({
-            owner: _owner,
-            depth: _depth,
-            bucketDepth: _bucketDepth,
-            immutableFlag: _immutable,
-            normalisedBalance: normalisedBalance,
-            lastUpdatedBlockNumber: block.number
-        });
-
-        tree.insert(_batchId, normalisedBalance);
-
-        emit BatchCreated(_batchId, totalAmount, normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
+        uint256 normalisedBalance = _expiryBucketStart(_initialBalancePerChunk);
+        uint256 totalAmount = (normalisedBalance - currentTotalOutPayment()) * (1 << _depth);
+        _storeBatch(_batchId, _owner, _depth, _bucketDepth, _immutable, normalisedBalance, totalAmount);
     }
 
     /**
@@ -331,11 +323,12 @@ contract PostageStamp is AccessControl, Pausable {
     /**
      * @notice Top up an existing batch.
      * @dev At least `_topupAmountPerChunk*2^depth` tokens must be approved in the ERC20 token contract.
+     * The contract charges only for whole expiry buckets, and rejects a top-up of less than one expiry bucket.
      * @param _batchId The id of an existing batch.
      * @param _topupAmountPerChunk The amount of additional tokens to add per chunk.
      */
     function topUp(bytes32 _batchId, uint256 _topupAmountPerChunk) external whenNotPaused {
-        Batch memory batch = batches[_batchId];
+        Batch memory batch = batchData[_batchId];
 
         if (batch.owner == address(0)) {
             revert BatchDoesNotExist();
@@ -353,29 +346,38 @@ contract PostageStamp is AccessControl, Pausable {
             revert InsufficientBalance();
         }
 
+        // The batch must expire at the start of an expiry bucket: the sender pays only for whole expiry buckets.
+        _topupAmountPerChunk -= _topupAmountPerChunk % EXPIRY_BUCKET_WIDTH;
+        if (_topupAmountPerChunk == 0) {
+            revert TopUpTooSmall();
+        }
+
         // per chunk balance multiplied by the batch size in chunks must be transferred from the sender
         uint256 totalAmount = _topupAmountPerChunk * (1 << batch.depth);
         if (!ERC20(bzzToken).transferFrom(msg.sender, address(this), totalAmount)) {
             revert TransferFailed();
         }
 
-        // update by removing batch and then reinserting
-        tree.remove(_batchId, batch.normalisedBalance);
+        _account(type(uint256).max);
+        uint256 size = uint256(1) << batch.depth;
+        _remove(size, batch.normalisedBalance);
         batch.normalisedBalance = batch.normalisedBalance + (_topupAmountPerChunk);
-        tree.insert(_batchId, batch.normalisedBalance);
+        _add(size, batch.normalisedBalance);
 
-        batches[_batchId].normalisedBalance = batch.normalisedBalance;
+        batchData[_batchId].normalisedBalance = batch.normalisedBalance;
         emit BatchTopUp(_batchId, totalAmount, batch.normalisedBalance);
     }
 
     /**
      * @notice Increase the depth of an existing batch.
-     * @dev Can only be called by the owner of the batch.
+     * @dev Can only be called by the owner of the batch. The new normalised balance is rounded down to the start of
+     * an expiry bucket. The rest, less than one expiry bucket per chunk, stays in the contract and does not enter
+     * the pot.
      * @param _batchId the id of an existing batch.
      * @param _newDepth the new (larger than the previous one) depth for this batch.
      */
     function increaseDepth(bytes32 _batchId, uint8 _newDepth) external whenNotPaused {
-        Batch memory batch = batches[_batchId];
+        Batch memory batch = batchData[_batchId];
 
         if (batch.owner != msg.sender) {
             revert NotBatchOwner();
@@ -383,6 +385,10 @@ contract PostageStamp is AccessControl, Pausable {
 
         if (!(minimumBucketDepth < _newDepth && batch.depth < _newDepth)) {
             revert DepthNotIncreasing();
+        }
+
+        if (_newDepth > MAX_DEPTH) {
+            revert InvalidDepth();
         }
 
         if (batch.normalisedBalance <= currentTotalOutPayment()) {
@@ -396,15 +402,14 @@ contract PostageStamp is AccessControl, Pausable {
             revert InsufficientBalance();
         }
 
-        expireLimited(type(uint256).max);
-        validChunkCount += (1 << _newDepth) - (1 << batch.depth);
-        tree.remove(_batchId, batch.normalisedBalance);
-        batches[_batchId].depth = _newDepth;
-        batches[_batchId].lastUpdatedBlockNumber = block.number;
+        _account(type(uint256).max);
+        _remove(uint256(1) << batch.depth, batch.normalisedBalance);
+        batch.normalisedBalance = _expiryBucketStart(newRemainingBalance);
+        _add(uint256(1) << _newDepth, batch.normalisedBalance);
 
-        batch.normalisedBalance = currentTotalOutPayment() + newRemainingBalance;
-        batches[_batchId].normalisedBalance = batch.normalisedBalance;
-        tree.insert(_batchId, batch.normalisedBalance);
+        batchData[_batchId].depth = _newDepth;
+        batchData[_batchId].lastUpdatedBlockNumber = uint64(block.number);
+        batchData[_batchId].normalisedBalance = batch.normalisedBalance;
 
         emit BatchDepthIncrease(_batchId, _newDepth, batch.normalisedBalance);
     }
@@ -418,6 +423,9 @@ contract PostageStamp is AccessControl, Pausable {
         if (!hasRole(PRICE_ORACLE_ROLE, msg.sender)) {
             revert PriceOracleOnly();
         }
+
+        // The old price is valid up to the start of the round, so close the round before the price changes.
+        _closeRound(type(uint256).max);
 
         if (lastPrice != 0) {
             totalOutPayment = currentTotalOutPayment();
@@ -438,78 +446,28 @@ contract PostageStamp is AccessControl, Pausable {
     }
 
     /**
-     * @notice Reclaims a limited number of expired batches
-     * @dev Can be used if reclaiming all expired batches would exceed the block gas limit, causing other
-     * contract method calls to fail.
-     * @param limit The maximum number of batches to expire.
+     * @notice Bring the pot up to date for a limited number of expiry buckets.
+     * @dev Can be used if bringing the pot up to date in one call would exceed the block gas limit.
+     * Each expiry bucket in use whose start the outpayment passed counts as one.
+     * @param limit The maximum number of expiry buckets to close.
      */
     function expireLimited(uint256 limit) public {
-        // the lower bound of the normalised balance for which we will check if batches have expired
-        uint256 _lastExpiryBalance = lastExpiryBalance;
-        uint256 i;
-        for (i; i < limit; ) {
-            if (isBatchesTreeEmpty()) {
-                lastExpiryBalance = currentTotalOutPayment();
-                break;
-            }
-            // get the batch with the smallest normalised balance
-            bytes32 fbi = firstBatchId();
-            // if the batch with the smallest balance has not yet expired
-            // we have already reached the end of the batches we need
-            // to expire, so exit the loop
-            if (remainingBalance(fbi) > 0) {
-                // the upper bound of the normalised balance for which we will check if batches have expired
-                // value is updated when there are no expired batches left
-                lastExpiryBalance = currentTotalOutPayment();
-                break;
-            }
-            // otherwise, the batch with the smallest balance has expired,
-            // so we must remove the chunks this batch contributes to the global validChunkCount
-            Batch memory batch = batches[fbi];
-            uint256 batchSize = 1 << batch.depth;
-
-            if (validChunkCount < batchSize) {
-                revert InsufficienChunkCount();
-            }
-            validChunkCount -= batchSize;
-            // since the batch expired _during_ the period we must add
-            // remaining normalised payout for this batch only
-            pot += batchSize * (batch.normalisedBalance - _lastExpiryBalance);
-            tree.remove(fbi, batch.normalisedBalance);
-            delete batches[fbi];
-
-            unchecked {
-                ++i;
-            }
-        }
-        // then, for all batches that have _not_ expired during the period
-        // add the total normalised payout of all batches
-        // multiplied by the remaining total valid chunk count
-        // to the pot for the period since the last expiry
-
-        if (lastExpiryBalance < _lastExpiryBalance) {
-            revert TotalOutpaymentDecreased();
-        }
-
-        // then, for all batches that have _not_ expired during the period
-        // add the total normalised payout of all batches
-        // multiplied by the remaining total valid chunk count
-        // to the pot for the period since the last expiry
-        pot += validChunkCount * (lastExpiryBalance - _lastExpiryBalance);
+        _account(limit);
     }
 
     /**
-     * @notice The current pot.
+     * @notice The amount that the next winner gets: what the batches paid up to the start of the current round,
+     * and no winner got yet.
      */
     function totalPot() public returns (uint256) {
-        expireLimited(type(uint256).max);
+        _account(type(uint256).max);
         uint256 balance = ERC20(bzzToken).balanceOf(address(this));
-        return pot < balance ? pot : balance;
+        return claimablePot < balance ? claimablePot : balance;
     }
 
     /**
-     * @notice Withdraw the pot, authorised callers only.
-     * @param beneficiary Recieves the current total pot.
+     * @notice Withdraw the claimable pot, authorised callers only.
+     * @param beneficiary Recieves the claimable pot.
      */
 
     function withdraw(address beneficiary) external {
@@ -523,7 +481,9 @@ contract PostageStamp is AccessControl, Pausable {
         }
 
         emit PotWithdrawn(beneficiary, totalAmount);
-        pot = 0;
+        // The payments of the open round stay in the pot.
+        pot -= claimablePot;
+        claimablePot = 0;
     }
 
     /**
@@ -574,10 +534,10 @@ contract PostageStamp is AccessControl, Pausable {
      * @param _batchId The id of an existing batch.
      */
     function remainingBalance(bytes32 _batchId) public view returns (uint256) {
-        Batch memory batch = batches[_batchId];
+        Batch memory batch = batchData[_batchId];
 
         if (batch.owner == address(0)) {
-            revert BatchDoesNotExist(); // Batch does not exist or expired
+            revert BatchDoesNotExist(); // Batch does not exist
         }
 
         if (batch.normalisedBalance <= currentTotalOutPayment()) {
@@ -588,55 +548,224 @@ contract PostageStamp is AccessControl, Pausable {
     }
 
     /**
-     * @notice Indicates whether expired batches exist.
+     * @notice Indicates whether batches expired since the last pot update.
      */
     function expiredBatchesExist() public view returns (bool) {
-        if (isBatchesTreeEmpty()) {
-            return false;
-        }
-        return (remainingBalance(firstBatchId()) <= 0);
+        uint256 end = currentTotalOutPayment() / EXPIRY_BUCKET_WIDTH + 1;
+        return _nextExpiryBucket(lastExpiryBalance / EXPIRY_BUCKET_WIDTH + 1, end) < end;
     }
 
     /**
-     * @notice Return true if no batches exist
+     * @notice Batch data. All values are zero for a batch that does not exist or is expired.
      */
-    function isBatchesTreeEmpty() public view returns (bool) {
-        return tree.count() == 0;
+    function batches(
+        bytes32 _batchId
+    )
+        public
+        view
+        returns (
+            address owner,
+            uint8 depth,
+            uint8 bucketDepth,
+            bool immutableFlag,
+            uint256 normalisedBalance,
+            uint256 lastUpdatedBlockNumber
+        )
+    {
+        Batch storage batch = batchData[_batchId];
+        if (_isAlive(batch)) {
+            return (
+                batch.owner,
+                batch.depth,
+                batch.bucketDepth,
+                batch.immutableFlag,
+                batch.normalisedBalance,
+                batch.lastUpdatedBlockNumber
+            );
+        }
+    }
+
+    function batchOwner(bytes32 _batchId) public view returns (address owner) {
+        (owner, , , , , ) = batches(_batchId);
+    }
+
+    function batchDepth(bytes32 _batchId) public view returns (uint8 depth) {
+        (, depth, , , , ) = batches(_batchId);
+    }
+
+    function batchBucketDepth(bytes32 _batchId) public view returns (uint8 bucketDepth) {
+        (, , bucketDepth, , , ) = batches(_batchId);
+    }
+
+    function batchImmutableFlag(bytes32 _batchId) public view returns (bool immutableFlag) {
+        (, , , immutableFlag, , ) = batches(_batchId);
+    }
+
+    function batchNormalisedBalance(bytes32 _batchId) public view returns (uint256 normalisedBalance) {
+        (, , , , normalisedBalance, ) = batches(_batchId);
+    }
+
+    function batchLastUpdatedBlockNumber(bytes32 _batchId) public view returns (uint256 lastUpdatedBlockNumber) {
+        (, , , , , lastUpdatedBlockNumber) = batches(_batchId);
+    }
+
+    ////////////////////////////////////////
+    //              INTERNAL              //
+    ////////////////////////////////////////
+
+    function _isAlive(Batch storage batch) internal view returns (bool) {
+        return batch.owner != address(0) && batch.normalisedBalance > currentTotalOutPayment();
     }
 
     /**
-     * @notice Get the first batch id ordered by ascending normalised balance.
-     * @dev If more than one batch id, return index at 0, if no batches, revert.
+     * @dev The normalised balance of a batch that gets `_balancePerChunk` now: the start of the last expiry bucket
+     * that the balance reaches. So the batch pays the pot only for whole expiry buckets, and nothing of it is late.
      */
-    function firstBatchId() public view returns (bytes32) {
-        uint256 val = tree.first();
-        if (val == 0) {
-            revert NoBatchesExist();
+    function _expiryBucketStart(uint256 _balancePerChunk) internal view returns (uint256 normalisedBalance) {
+        normalisedBalance = currentTotalOutPayment() + _balancePerChunk;
+        normalisedBalance -= normalisedBalance % EXPIRY_BUCKET_WIDTH;
+        if (normalisedBalance <= currentTotalOutPayment()) {
+            revert ZeroBalance();
         }
-        return tree.valueKeyAtIndex(val, 0);
     }
 
-    function batchOwner(bytes32 _batchId) public view returns (address) {
-        return batches[_batchId].owner;
+    function _storeBatch(
+        bytes32 _batchId,
+        address _owner,
+        uint8 _depth,
+        uint8 _bucketDepth,
+        bool _immutable,
+        uint256 _normalisedBalance,
+        uint256 _totalAmount
+    ) internal {
+        if (_depth > MAX_DEPTH) {
+            revert InvalidDepth();
+        }
+
+        // This also removes the chunks of an expired batch with the same id.
+        _account(type(uint256).max);
+        _add(uint256(1) << _depth, _normalisedBalance);
+
+        batchData[_batchId] = Batch({
+            owner: _owner,
+            depth: _depth,
+            bucketDepth: _bucketDepth,
+            immutableFlag: _immutable,
+            lastUpdatedBlockNumber: uint64(block.number),
+            normalisedBalance: _normalisedBalance
+        });
+
+        emit BatchCreated(_batchId, _totalAmount, _normalisedBalance, _owner, _depth, _bucketDepth, _immutable);
     }
 
-    function batchDepth(bytes32 _batchId) public view returns (uint8) {
-        return batches[_batchId].depth;
+    // ----------------------------- Pot accounting ------------------------------
+
+    /**
+     * @dev Bring the pot up to date: first up to the start of the current round, then up to this block.
+     * Close at most `limit` expiry buckets.
+     */
+    function _account(uint256 limit) internal {
+        uint256 closed = _closeRound(limit);
+        if (roundStart == _currentRoundStart()) {
+            _charge(currentTotalOutPayment(), limit - closed);
+        }
     }
 
-    function batchBucketDepth(bytes32 _batchId) public view returns (uint8) {
-        return batches[_batchId].bucketDepth;
+    function _currentRoundStart() internal view returns (uint256) {
+        return block.number - (block.number % ROUND_LENGTH);
     }
 
-    function batchImmutableFlag(bytes32 _batchId) public view returns (bool) {
-        return batches[_batchId].immutableFlag;
+    /**
+     * @dev At the first update in a round, charge the batches up to the start of the round. The pot is then what
+     * the batches paid in the completed rounds, and the next winner gets it. The price did not change since the
+     * start of the round, because setPrice calls this function first.
+     */
+    function _closeRound(uint256 limit) internal returns (uint256 closed) {
+        uint256 start = _currentRoundStart();
+        if (roundStart == start) {
+            return 0;
+        }
+        uint256 outPayment = currentTotalOutPayment() - (block.number - start) * lastPrice;
+        closed = _charge(outPayment, limit);
+        // If the limit stopped the charge, the next update continues it.
+        if (lastExpiryBalance == outPayment) {
+            roundStart = uint64(start);
+            claimablePot = pot;
+        }
     }
 
-    function batchNormalisedBalance(bytes32 _batchId) public view returns (uint256) {
-        return batches[_batchId].normalisedBalance;
+    /**
+     * @dev Add to the pot what the batches pay while the outpayment goes from lastExpiryBalance to `to`. Close at
+     * most `limit` expiry buckets. If the limit stops it, lastExpiryBalance stays at the start of the last closed
+     * expiry bucket. Returns the number of closed expiry buckets.
+     */
+    function _charge(uint256 to, uint256 limit) internal returns (uint256 closed) {
+        uint256 from = lastExpiryBalance;
+        if (to <= from) {
+            return 0;
+        }
+        uint256 end = to / EXPIRY_BUCKET_WIDTH + 1;
+        uint256 live = validChunkCount;
+        uint256 paid;
+        uint256 b = _nextExpiryBucket(from / EXPIRY_BUCKET_WIDTH + 1, end);
+        while (b < end) {
+            if (closed == limit) {
+                to = from;
+                break;
+            }
+            // All live batches pay up to the start of expiry bucket b. There, the batches of expiry bucket b expire.
+            paid += live * (b * EXPIRY_BUCKET_WIDTH - from);
+            from = b * EXPIRY_BUCKET_WIDTH;
+            live -= expiryBuckets[b];
+            delete expiryBuckets[b];
+            expiryBucketBitmap[b >> 8] &= ~(uint256(1) << (b & 255));
+            unchecked {
+                ++closed;
+            }
+            b = _nextExpiryBucket(b + 1, end);
+        }
+        pot += paid + live * (to - from);
+        lastExpiryBalance = to;
+        validChunkCount = live;
     }
 
-    function batchLastUpdatedBlockNumber(bytes32 _batchId) public view returns (uint256) {
-        return batches[_batchId].lastUpdatedBlockNumber;
+    /// @dev The first expiry bucket in use in [from, to), or `to`.
+    function _nextExpiryBucket(uint256 from, uint256 to) internal view returns (uint256) {
+        while (from < to) {
+            uint256 word = expiryBucketBitmap[from >> 8] >> (from & 255);
+            if (word != 0) {
+                // index of the lowest set bit
+                uint256 i;
+                if (word & type(uint128).max == 0) (i, word) = (i + 128, word >> 128);
+                if (word & type(uint64).max == 0) (i, word) = (i + 64, word >> 64);
+                if (word & type(uint32).max == 0) (i, word) = (i + 32, word >> 32);
+                if (word & type(uint16).max == 0) (i, word) = (i + 16, word >> 16);
+                if (word & type(uint8).max == 0) (i, word) = (i + 8, word >> 8);
+                if (word & 15 == 0) (i, word) = (i + 4, word >> 4);
+                if (word & 3 == 0) (i, word) = (i + 2, word >> 2);
+                if (word & 1 == 0) i += 1;
+                return from + i < to ? from + i : to;
+            }
+            from = ((from >> 8) + 1) << 8;
+        }
+        return to;
+    }
+
+    /// @dev A live batch with `size` chunks gets the normalised balance `balance`. Call `_account` first.
+    function _add(uint256 size, uint256 balance) internal {
+        uint256 b = balance / EXPIRY_BUCKET_WIDTH;
+        validChunkCount += size;
+        expiryBuckets[b] += size;
+        expiryBucketBitmap[b >> 8] |= uint256(1) << (b & 255);
+    }
+
+    /// @dev A live batch with `size` chunks leaves the normalised balance `balance`. Call `_account` first.
+    function _remove(uint256 size, uint256 balance) internal {
+        uint256 b = balance / EXPIRY_BUCKET_WIDTH;
+        validChunkCount -= size;
+        expiryBuckets[b] -= size;
+        if (expiryBuckets[b] == 0) {
+            expiryBucketBitmap[b >> 8] &= ~(uint256(1) << (b & 255));
+        }
     }
 }
