@@ -1237,9 +1237,9 @@ describe('Redistribution', function () {
             const postage = await ethers.getContract('PostageStamp', deployer);
             const validityBlockTx = await postage.setMinimumValidityBlocks(1);
             await validityBlockTx.wait();
-            // A batch ends at the start of a bucket. Buy up to the next one.
-            const bucket = await postage.BUCKET();
-            const initialPaymentPerChunk = bucket.toNumber();
+            // A batch ends at the start of an expiry bucket. Buy up to the next one.
+            const expiryBucketWidth = await postage.EXPIRY_BUCKET_WIDTH();
+            const initialPaymentPerChunk = expiryBucketWidth.toNumber();
             const batchSize = 2 ** batch.depth;
             const transferAmount = initialPaymentPerChunk * batchSize;
             await mintAndApprove(deployer, deployer, postage.address, transferAmount.toString());

@@ -1,5 +1,5 @@
 // Gas of the stamp operations: master's PostageStamp (batch tree, PostageStampReference) against
-// PostageStamp with bucket sums. Run: npx hardhat run scripts/gas-postage-buckets.ts
+// PostageStamp with expiry buckets. Run: npx hardhat run scripts/gas-postage-expiry-buckets.ts
 import { ethers, network } from 'hardhat';
 import { BigNumber, Contract } from 'ethers';
 
@@ -64,13 +64,13 @@ async function measure(name: string, token: Contract) {
 async function main() {
   const token = await (await ethers.getContractFactory('TestToken')).deploy('sBZZ', 'sBZZ', '1' + '0'.repeat(40));
   const master = await measure('PostageStampReference', token);
-  const buckets = await measure('PostageStamp', token);
-  console.log('| Operation | master (batch tree) | bucket sums | change |');
+  const pr = await measure('PostageStamp', token);
+  console.log('| Operation | master (batch tree) | expiry buckets | change |');
   console.log('| --- | ---: | ---: | ---: |');
   for (const k of Object.keys(master)) {
-    const change = Math.round(((buckets[k] - master[k]) / master[k]) * 100);
+    const change = Math.round(((pr[k] - master[k]) / master[k]) * 100);
     console.log(
-      `| ${k} | ${master[k].toLocaleString('en-US')} | ${buckets[k].toLocaleString('en-US')} | ${
+      `| ${k} | ${master[k].toLocaleString('en-US')} | ${pr[k].toLocaleString('en-US')} | ${
         change > 0 ? '+' : ''
       }${change}% |`
     );

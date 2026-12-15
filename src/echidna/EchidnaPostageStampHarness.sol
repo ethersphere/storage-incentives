@@ -241,7 +241,7 @@ contract EchidnaPostageStampHarness {
 
         bool ok = a.topUp(batchId, perChunk);
         if (!ok) return;
-        // The contract charges only for whole buckets.
+        // The contract charges only for whole expiry buckets.
         perChunk = _roundDown(perChunk);
         uint256 totalAmount = perChunk * (1 << depth);
         _checkNonInterference();
@@ -435,7 +435,7 @@ contract EchidnaPostageStampHarness {
         if (stamp.batchBucketDepth(pendingBatchId) != pendingCreateBucketDepth) return false;
         if (stamp.batchImmutableFlag(pendingBatchId) != pendingCreateImmutable) return false;
 
-        // Normalised balance is currentTotalOutPayment + perChunk at creation time, rounded down to a bucket.
+        // Normalised balance is currentTotalOutPayment + perChunk at creation time, rounded down to an expiry bucket.
         if (stamp.batchNormalisedBalance(pendingBatchId) != pendingCreateNormalisedExpected) return false;
         return true;
     }
@@ -491,9 +491,9 @@ contract EchidnaPostageStampHarness {
         return stamp.claimablePot() <= stamp.pot() && stamp.pot() <= token.balanceOf(address(stamp));
     }
 
-    function echidna_batches_end_at_a_bucket() external view returns (bool) {
+    function echidna_batches_end_at_an_expiry_bucket() external view returns (bool) {
         for (uint256 i = 0; i < MAX_TRACKED; i++) {
-            if (stamp.batchNormalisedBalance(tracked[i]) % stamp.BUCKET() != 0) return false;
+            if (stamp.batchNormalisedBalance(tracked[i]) % stamp.EXPIRY_BUCKET_WIDTH() != 0) return false;
         }
         return true;
     }
@@ -516,7 +516,7 @@ contract EchidnaPostageStampHarness {
     // -----------------------------
 
     function _roundDown(uint256 balance) internal view returns (uint256) {
-        return balance - (balance % stamp.BUCKET());
+        return balance - (balance % stamp.EXPIRY_BUCKET_WIDTH());
     }
 
     function _actor(uint8 actorId) internal view returns (EchidnaPostageActor) {
@@ -638,14 +638,14 @@ contract EchidnaPostageStampHarness {
         uint256 maxPerChunk = available / denom;
         if (maxPerChunk == 0) return;
         // Give half of the batches a short life, so that they expire inside the sequence.
-        uint256 shortLife = 2 * stamp.minimumInitialBalancePerChunk() + 4 * stamp.BUCKET();
+        uint256 shortLife = 2 * stamp.minimumInitialBalancePerChunk() + 4 * stamp.EXPIRY_BUCKET_WIDTH();
         if (uint256(tmpNonce) & 256 != 0 && shortLife < maxPerChunk) maxPerChunk = shortLife;
         uint256 perChunk = (initialPerChunk % maxPerChunk) + 1; // non-zero
 
         // Store pre-call snapshots directly into pending fields (to reduce stack pressure).
         pendingStampTokenBalanceBefore = token.balanceOf(address(stamp));
         pendingCreateNormalisedExpected = _roundDown(stamp.currentTotalOutPayment() + perChunk);
-        // If the balance does not reach a bucket, the call reverts and nothing is checked.
+        // If the balance does not reach an expiry bucket, the call reverts and nothing is checked.
         if (pendingCreateNormalisedExpected > stamp.currentTotalOutPayment()) {
             pendingCreateTotalAmount = (pendingCreateNormalisedExpected - stamp.currentTotalOutPayment()) * denom;
         }

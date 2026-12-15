@@ -34,8 +34,8 @@ Users purchase postage stamps to store data on Swarm:
 ```
 User → PostageStamp.createBatch()
   ├─ Calculate initial balance per chunk
-  ├─ Normalize balance with current price, rounded down to a balance bucket
-  ├─ Add the chunks of the batch to its balance bucket
+  ├─ Normalize balance with current price, rounded down to an expiry bucket
+  ├─ Add the chunks of the batch to its expiry bucket
   └─ Track valid chunk capacity
 ```
 
@@ -96,6 +96,7 @@ Redistribution → PriceOracle.adjustPrice(redundancy)
 - **Normalized Balance**: Per-chunk storage cost accumulated over time
 - **Valid Chunk Count**: Current capacity of valid batches
 - **Pot**: What the live batches paid for the time that passed. A winner gets the part up to the start of the round
+- **Expiry Bucket**: The batches that expire at the same point. The contract keeps the sum of their chunks
 
 **Expiration Formula**:
 ```
@@ -162,12 +163,12 @@ All contracts (except Token) implement pausable functionality for emergency situ
 
 ```solidity
 function expireLimited(uint256 limit) {
-    // All batches of a balance bucket expire at its start
-    for (each balance bucket in use up to currentTotalOutPayment, at most limit) {
+    // All batches of an expiry bucket expire at its start
+    for (each expiry bucket in use up to currentTotalOutPayment, at most limit) {
         pot += validChunkCount * (bucketStart - lastExpiryBalance)
-        validChunkCount -= buckets[bucket]
+        validChunkCount -= expiryBuckets[bucket]
         lastExpiryBalance = bucketStart
-        delete buckets[bucket]
+        delete expiryBuckets[bucket]
     }
     pot += validChunkCount * (currentTotalOutPayment - lastExpiryBalance)
     lastExpiryBalance = currentTotalOutPayment
@@ -217,7 +218,7 @@ The `expireLimited()` function allows capping gas usage when many batches expire
 ### State Variables
 
 - Uses `unchecked` blocks for safe arithmetic
-- Uses balance buckets, so the gas of a purchase does not depend on the number of batches
+- Uses expiry buckets, so the gas of a purchase does not depend on the number of batches
 - Minimal storage writes in hot paths
 
 ## Upgrade Path

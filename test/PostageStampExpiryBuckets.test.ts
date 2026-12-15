@@ -2,9 +2,10 @@ import { expect } from './util/chai';
 import { deployments, ethers, network } from 'hardhat';
 import { BigNumber, Contract, Signer } from 'ethers';
 
-// PostageStamp rounds the normalised balance of each batch down to the start of a bucket, and keeps one chunk sum
-// for each bucket instead of a sorted tree of the batches. A winner gets what the batches paid up to the start of
-// the current round. These tests check the rounding, the expiry and the pot. The last tests run random histories:
+// PostageStamp rounds the normalised balance of each batch down to the start of an expiry bucket. It keeps one chunk
+// sum for each expiry bucket instead of a sorted tree of the batches. A winner gets what the batches paid up to the
+// start of the current round. These tests check the rounding, the expiry and the pot. The last tests run random
+// histories:
 // - against master's PostageStamp (PostageStampReference) in the same blocks. The reference gets the rounded
 //   amounts, so both have the same batches. Then the batch views, validChunkCount and all payments must be equal;
 // - against a model in this file, which knows the payments of each batch. This also covers depth increases (master
@@ -46,11 +47,11 @@ function rng(seed: number) {
   };
 }
 
-describe('PostageStamp bucket accounting', function () {
+describe('PostageStamp expiry buckets', function () {
   let deployer: Signer, other: Signer;
   let me: string, winner: string;
   let token: Contract, stamp: Contract;
-  let BUCKET: BigNumber;
+  let EXPIRY_BUCKET_WIDTH: BigNumber;
 
   // The local deploy fixture (deploy/local/010_deploy_cluster.ts) mines a block each 5 seconds. Such a block can come
   // between two steps of these tests. Stop it, and start it again after them if the fixture ran.
@@ -78,7 +79,7 @@ describe('PostageStamp bucket accounting', function () {
     token = await (await ethers.getContractFactory('TestToken')).deploy('sBZZ', 'sBZZ', '1' + '0'.repeat(30));
     stamp = await deploy('PostageStamp');
     await stamp.setPrice(PRICE);
-    BUCKET = await stamp.BUCKET();
+    EXPIRY_BUCKET_WIDTH = await stamp.EXPIRY_BUCKET_WIDTH();
   });
 
   async function create(nonce: string, perChunk: BigNumber | number, depth = 18) {
@@ -96,9 +97,9 @@ describe('PostageStamp bucket accounting', function () {
     await expect(stamp.withdraw(winner)).to.emit(stamp, 'PotWithdrawn');
   });
 
-  it('rounds the end of a batch down to a bucket, and charges only up to there', async function () {
+  it('rounds the end of a batch down to an expiry bucket, and charges only up to there', async function () {
     const perChunk = (await stamp.minimumInitialBalancePerChunk()).mul(3).add(12345);
-    const roundDown = (v: BigNumber) => v.sub(v.mod(BUCKET));
+    const roundDown = (v: BigNumber) => v.sub(v.mod(EXPIRY_BUCKET_WIDTH));
 
     let outPayment = (await stamp.currentTotalOutPayment()).add(PRICE);
     let end = roundDown(outPayment.add(perChunk));
@@ -106,42 +107,42 @@ describe('PostageStamp bucket accounting', function () {
     await expect(stamp.createBatch(me, perChunk, 18, 16, ZERO, false))
       .to.emit(stamp, 'BatchCreated')
       .withArgs(batchId(me, ZERO), charged, end, me, 18, 16, false);
-    expect(end.gt(outPayment.add(perChunk).sub(BUCKET))).to.eq(true);
+    expect(end.gt(outPayment.add(perChunk).sub(EXPIRY_BUCKET_WIDTH))).to.eq(true);
     expect(await token.balanceOf(stamp.address)).to.eq(charged);
 
-    // A top-up of 2.5 buckets adds 2 buckets.
+    // A top-up of 2.5 expiry buckets adds 2 expiry buckets.
     const id = batchId(me, ZERO);
-    end = end.add(BUCKET.mul(2));
-    await expect(stamp.topUp(id, BUCKET.mul(5).div(2)))
+    end = end.add(EXPIRY_BUCKET_WIDTH.mul(2));
+    await expect(stamp.topUp(id, EXPIRY_BUCKET_WIDTH.mul(5).div(2)))
       .to.emit(stamp, 'BatchTopUp')
-      .withArgs(id, BUCKET.mul(2).shl(18), end);
-    charged = charged.add(BUCKET.mul(2).shl(18));
+      .withArgs(id, EXPIRY_BUCKET_WIDTH.mul(2).shl(18), end);
+    charged = charged.add(EXPIRY_BUCKET_WIDTH.mul(2).shl(18));
     expect(await token.balanceOf(stamp.address)).to.eq(charged);
 
-    // A depth increase also ends at the start of a bucket.
+    // A depth increase also ends at the start of an expiry bucket.
     outPayment = (await stamp.currentTotalOutPayment()).add(PRICE);
     end = roundDown(outPayment.add(end.sub(outPayment).div(2)));
     await expect(stamp.increaseDepth(id, 19)).to.emit(stamp, 'BatchDepthIncrease').withArgs(id, 19, end);
     expect(await token.balanceOf(stamp.address)).to.eq(charged);
   });
 
-  it('rejects a balance or a top-up that does not reach a bucket', async function () {
+  it('rejects a balance or a top-up that does not reach an expiry bucket', async function () {
     const perChunk = (await stamp.minimumInitialBalancePerChunk()).mul(2);
     const id = await create(ZERO, perChunk);
-    await expect(stamp.topUp(id, BUCKET.sub(1))).to.be.revertedWith('TopUpTooSmall()');
+    await expect(stamp.topUp(id, EXPIRY_BUCKET_WIDTH.sub(1))).to.be.revertedWith('TopUpTooSmall()');
     await expect(stamp.topUp(id, 0)).to.be.revertedWith('TopUpTooSmall()');
-    await stamp.topUp(id, BUCKET);
+    await stamp.topUp(id, EXPIRY_BUCKET_WIDTH);
 
     await stamp.setMinimumValidityBlocks(0);
     const nonce = hexZeroPad('0x01', 32);
-    const toEdge = BUCKET.sub((await stamp.currentTotalOutPayment()).add(PRICE).mod(BUCKET));
-    // One unit less than the distance to the next bucket, in the next block and in the block after it.
+    const toEdge = EXPIRY_BUCKET_WIDTH.sub((await stamp.currentTotalOutPayment()).add(PRICE).mod(EXPIRY_BUCKET_WIDTH));
+    // One unit less than the distance to the next expiry bucket, in the next block and in the block after it.
     await expect(stamp.createBatch(me, toEdge.sub(1), 18, 16, nonce, false)).to.be.revertedWith('ZeroBalance()');
     await stamp.createBatch(me, toEdge.sub(PRICE), 18, 16, nonce, false);
   });
 
   it('hides an expired batch at once and lets its id be used again', async function () {
-    const perChunk = (await stamp.minimumInitialBalancePerChunk()).add(BUCKET);
+    const perChunk = (await stamp.minimumInitialBalancePerChunk()).add(EXPIRY_BUCKET_WIDTH);
     const id = await create(ZERO, perChunk);
     expect((await stamp.batches(id)).owner).to.eq(me);
 
@@ -151,7 +152,7 @@ describe('PostageStamp bucket accounting', function () {
     expect(await stamp.batchOwner(id)).to.eq(AddressZero);
     expect(await stamp.batchDepth(id)).to.eq(0);
     expect(await stamp.remainingBalance(id)).to.eq(0);
-    await expect(stamp.topUp(id, BUCKET)).to.be.revertedWith('BatchExpired()');
+    await expect(stamp.topUp(id, EXPIRY_BUCKET_WIDTH)).to.be.revertedWith('BatchExpired()');
     await expect(stamp.increaseDepth(id, 19)).to.be.revertedWith('BatchExpired()');
 
     // The id can be bought again. The old batch still pays its balance into the pot.
@@ -164,8 +165,8 @@ describe('PostageStamp bucket accounting', function () {
     expect(await stamp.pot()).to.eq(await token.balanceOf(stamp.address));
   });
 
-  it('expires a batch in the block in which the outpayment reaches its bucket', async function () {
-    const id = await create(ZERO, (await stamp.minimumInitialBalancePerChunk()).add(BUCKET));
+  it('expires a batch in the block in which the outpayment reaches its expiry bucket', async function () {
+    const id = await create(ZERO, (await stamp.minimumInitialBalancePerChunk()).add(EXPIRY_BUCKET_WIDTH));
     const left = (await stamp.remainingBalance(id))
       .add(PRICE - 1)
       .div(PRICE)
@@ -183,10 +184,10 @@ describe('PostageStamp bucket accounting', function () {
     expect(await stamp.pot()).to.eq(await token.balanceOf(stamp.address));
   });
 
-  it('does not report a bucket that a top-up emptied', async function () {
-    const id = await create(ZERO, (await stamp.minimumInitialBalancePerChunk()).add(BUCKET));
+  it('does not report an expiry bucket that a top-up emptied', async function () {
+    const id = await create(ZERO, (await stamp.minimumInitialBalancePerChunk()).add(EXPIRY_BUCKET_WIDTH));
     const left = (await stamp.remainingBalance(id)).div(PRICE).toNumber();
-    await stamp.topUp(id, BUCKET.mul(10));
+    await stamp.topUp(id, EXPIRY_BUCKET_WIDTH.mul(10));
     await mine(left + 2); // after the first end of the batch
     expect(await stamp.batchOwner(id)).to.eq(me);
     expect(await stamp.expiredBatchesExist()).to.eq(false);
@@ -242,11 +243,12 @@ describe('PostageStamp bucket accounting', function () {
 
   it('does the same when expireLimited needs many calls', async function () {
     await stamp.setMinimumValidityBlocks(0);
-    for (let i = 1; i <= 6; i++) await create(hexZeroPad(ethers.utils.hexlify(i), 32), BUCKET.mul(i + 1), 17);
+    for (let i = 1; i <= 6; i++)
+      await create(hexZeroPad(ethers.utils.hexlify(i), 32), EXPIRY_BUCKET_WIDTH.mul(i + 1), 17);
     const paidIn = await token.balanceOf(stamp.address);
     await mine(1000);
 
-    // Each call closes one bucket. The open round is not closed yet, so the winner amount does not change.
+    // Each call closes one expiry bucket. The open round is not closed yet, so the winner amount does not change.
     for (let i = 5; i >= 1; i--) {
       await stamp.expireLimited(1);
       expect(await stamp.validChunkCount()).to.eq(i * 2 ** 17);
@@ -263,7 +265,9 @@ describe('PostageStamp bucket accounting', function () {
 
   it('rejects a depth that does not fit the chunk sums', async function () {
     await stamp.setMinimumValidityBlocks(0);
-    await expect(stamp.createBatch(me, BUCKET.mul(2), 65, 16, ZERO, false)).to.be.revertedWith('InvalidDepth()');
+    await expect(stamp.createBatch(me, EXPIRY_BUCKET_WIDTH.mul(2), 65, 16, ZERO, false)).to.be.revertedWith(
+      'InvalidDepth()'
+    );
   });
 
   describe('matches master PostageStamp', function () {
@@ -272,14 +276,14 @@ describe('PostageStamp bucket accounting', function () {
         // Seeds 1-3: there is a minimum validity, as on mainnet. Seeds 4-5: no minimum, so batches are shorter.
         const minimumValidity = seed <= 3 ? 100 : 0;
         const reference = await deploy('PostageStampReference');
-        const buckets = await deploy('PostageStamp');
+        const tested = await deploy('PostageStamp');
         const opts = { gasLimit: 10_000_000 };
 
         // Every operation goes to both contracts in the same block.
         const both = async (fn: (c: Contract) => Promise<unknown>) => {
           await network.provider.send('evm_setAutomine', [false]);
           await fn(reference);
-          await fn(buckets);
+          await fn(tested);
           await network.provider.send('evm_mine', []);
           await network.provider.send('evm_setAutomine', [true]);
         };
@@ -296,19 +300,21 @@ describe('PostageStamp bucket accounting', function () {
         for (let step = 0; step < 96; step++) {
           const at = `step ${step}`;
           const op = r(10);
-          const outPayment = (await buckets.currentTotalOutPayment()).add(price); // in the next block
+          const outPayment = (await tested.currentTotalOutPayment()).add(price); // in the next block
           if (op < 4 || ids.length === 0) {
             const nonce = keccak256(solidityPack(['uint256', 'uint256'], [seed, step]));
             const depth = 17 + r(5);
             const perChunk = BigNumber.from(price * blocks() + r(price));
-            const rounded = perChunk.sub(outPayment.add(perChunk).mod(BUCKET));
+            const rounded = perChunk.sub(outPayment.add(perChunk).mod(EXPIRY_BUCKET_WIDTH));
             await both((c) => c.createBatch(me, c === reference ? rounded : perChunk, depth, 16, nonce, false, opts));
             ids.push(batchId(me, nonce));
           } else if (op < 6) {
             const id = ids[r(ids.length)];
-            if ((await buckets.remainingBalance(id)).gt(price)) {
+            if ((await tested.remainingBalance(id)).gt(price)) {
               const amount = BigNumber.from(price * blocks() + r(price));
-              await both((c) => c.topUp(id, c === reference ? amount.sub(amount.mod(BUCKET)) : amount, opts));
+              await both((c) =>
+                c.topUp(id, c === reference ? amount.sub(amount.mod(EXPIRY_BUCKET_WIDTH)) : amount, opts)
+              );
             }
           } else if (op < 7) {
             price = newPrice();
@@ -322,36 +328,34 @@ describe('PostageStamp bucket accounting', function () {
 
           // A live batch has the same views in both. An expired batch has zero views in PostageStamp at once. Master
           // shows it until expireLimited deletes it.
-          const now = await buckets.currentTotalOutPayment();
+          const now = await tested.currentTotalOutPayment();
           expect(now).to.eq(await reference.currentTotalOutPayment());
           for (const id of ids) {
-            const [rb, bb] = await Promise.all([reference.batches(id), buckets.batches(id)]);
+            const [rb, bb] = await Promise.all([reference.batches(id), tested.batches(id)]);
             if (rb.owner !== AddressZero && rb.normalisedBalance.gt(now)) {
               expect([...bb].map(String), at).to.deep.eq([...rb].map(String));
               if (step % 8 === 7) {
-                expect(await buckets.remainingBalance(id), at).to.eq(await reference.remainingBalance(id));
-                expect(await buckets.batchOwner(id), at).to.eq(await reference.batchOwner(id));
-                expect(await buckets.batchDepth(id), at).to.eq(await reference.batchDepth(id));
-                expect(await buckets.batchBucketDepth(id), at).to.eq(await reference.batchBucketDepth(id));
+                expect(await tested.remainingBalance(id), at).to.eq(await reference.remainingBalance(id));
+                expect(await tested.batchOwner(id), at).to.eq(await reference.batchOwner(id));
+                expect(await tested.batchDepth(id), at).to.eq(await reference.batchDepth(id));
+                expect(await tested.batchBucketDepth(id), at).to.eq(await reference.batchBucketDepth(id));
               }
               seen.alive++;
             } else {
               if (rb.owner !== AddressZero) seen.hiddenBeforeExpiry++;
               expect([...bb].map(String), at).to.deep.eq([AddressZero, '0', '0', 'false', '0', '0']);
-              expect(await buckets.remainingBalance(id), at).to.eq(0);
+              expect(await tested.remainingBalance(id), at).to.eq(0);
             }
           }
 
           // The batches paid the same, and the same chunks are valid. Only the time of the payout differs: PostageStamp
           // holds exactly the tokens that its winners did not get yet.
           await both((c) => c.expireLimited(MAX, opts));
-          expect(await buckets.validChunkCount(), at).to.eq(await reference.validChunkCount());
-          expect(await buckets.lastExpiryBalance(), at).to.eq(await reference.lastExpiryBalance());
-          expect(await buckets.expiredBatchesExist(), at).to.eq(false);
-          const potDifference = (await buckets.pot()).sub(await reference.pot());
-          const tokenDifference = (await token.balanceOf(buckets.address)).sub(
-            await token.balanceOf(reference.address)
-          );
+          expect(await tested.validChunkCount(), at).to.eq(await reference.validChunkCount());
+          expect(await tested.lastExpiryBalance(), at).to.eq(await reference.lastExpiryBalance());
+          expect(await tested.expiredBatchesExist(), at).to.eq(false);
+          const potDifference = (await tested.pot()).sub(await reference.pot());
+          const tokenDifference = (await token.balanceOf(tested.address)).sub(await token.balanceOf(reference.address));
           expect(potDifference, at).to.eq(tokenDifference);
         }
         expect(seen.alive).to.be.gt(0);
@@ -361,7 +365,7 @@ describe('PostageStamp bucket accounting', function () {
         // All batches expire. Then both pots have all that is left.
         await mine(8000);
         await both((c) => c.expireLimited(MAX, opts));
-        for (const c of [reference, buckets]) {
+        for (const c of [reference, tested]) {
           expect(await c.validChunkCount()).to.eq(0);
           expect(await c.pot()).to.eq(await token.balanceOf(c.address));
           expect((await c.pot()).gt(0)).to.eq(true);
@@ -375,7 +379,7 @@ describe('PostageStamp bucket accounting', function () {
       it(`random history ${seed}`, async function () {
         const r = rng(seed * 104729);
         const b0 = BigNumber.from(0);
-        const roundDown = (v: BigNumber) => v.sub(v.mod(BUCKET));
+        const roundDown = (v: BigNumber) => v.sub(v.mod(EXPIRY_BUCKET_WIDTH));
         await stamp.setMinimumValidityBlocks(1);
 
         // The outpayment at each price change, to compute the outpayment at any later block.
@@ -413,14 +417,14 @@ describe('PostageStamp bucket accounting', function () {
           if (op < 40) {
             const nonce = hexZeroPad(ethers.utils.hexlify(step + 1), 32);
             const depth = 17 + r(6);
-            const amount = BUCKET.add(r(60_000_000));
+            const amount = EXPIRY_BUCKET_WIDTH.add(r(60_000_000));
             await stamp.createBatch(me, amount, depth, 16, nonce, false);
             const last = { from: o, to: roundDown(o.add(amount)), chunks: BigNumber.from(2 ** depth) };
             payments.push(last);
             batches.push({ id: batchId(me, nonce), depth, last });
             charged = charged.add(last.to.sub(o).mul(last.chunks));
           } else if (op < 52 && pick) {
-            const amount = BUCKET.add(r(20_000_000));
+            const amount = EXPIRY_BUCKET_WIDTH.add(r(20_000_000));
             await stamp.topUp(pick.id, amount);
             pick.last.to = pick.last.to.add(roundDown(amount));
             charged = charged.add(roundDown(amount).mul(pick.last.chunks));
