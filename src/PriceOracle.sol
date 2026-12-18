@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pragma solidity ^0.8.19;
 import "@openzeppelin/contracts/access/AccessControl.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
 import "./interface/IPostageStamp.sol";
 
 /**
@@ -9,7 +10,7 @@ import "./interface/IPostageStamp.sol";
  * @dev The price oracle contract emits a price feed using events.
  */
 
-contract PriceOracle is AccessControl {
+contract PriceOracle is AccessControl, Pausable {
     // ----------------------------- State variables ------------------------------
 
     // The address of the linked PostageStamp contract
@@ -17,9 +18,6 @@ contract PriceOracle is AccessControl {
 
     uint16 targetRedundancy = 4;
     uint16 maxConsideredExtraRedundancy = 4;
-
-    // When the contract is paused, price changes are not effective
-    bool public isPaused = false;
 
     // The number of the last round price adjusting happend
     uint64 public lastAdjustedRound;
@@ -100,7 +98,10 @@ contract PriceOracle is AccessControl {
     }
 
     function adjustPrice(uint16 redundancy) external returns (bool) {
-        if (isPaused == false) {
+        // When paused, skip the price change and return false. Do NOT revert here (no whenNotPaused):
+        // Redistribution.claim() calls adjustPrice(), so a revert would block every claim. Pausing the
+        // oracle only freezes the price.
+        if (!paused()) {
             if (!hasRole(PRICE_UPDATER_ROLE, msg.sender)) {
                 revert CallerNotPriceUpdater();
             }
@@ -168,14 +169,14 @@ contract PriceOracle is AccessControl {
         if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
             revert CallerNotAdmin();
         }
-        isPaused = true;
+        _pause();
     }
 
     function unPause() external {
         if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
             revert CallerNotAdmin();
         }
-        isPaused = false;
+        _unpause();
     }
 
     ////////////////////////////////////////

@@ -176,6 +176,39 @@ describe('PriceOracle', function () {
       });
     });
 
+    describe('pause', function () {
+      let priceOracle: Contract;
+
+      beforeEach(async function () {
+        priceOracle = await ethers.getContract('PriceOracle', deployer);
+      });
+
+      it('is not paused after deployment', async function () {
+        expect(await priceOracle.paused()).to.be.false;
+      });
+
+      it('admin can pause and unpause, with events', async function () {
+        await expect(priceOracle.pause()).to.emit(priceOracle, 'Paused').withArgs(deployer);
+        expect(await priceOracle.paused()).to.be.true;
+
+        await expect(priceOracle.unPause()).to.emit(priceOracle, 'Unpaused').withArgs(deployer);
+        expect(await priceOracle.paused()).to.be.false;
+      });
+
+      it('cannot pause twice or unpause when not paused', async function () {
+        await expect(priceOracle.unPause()).to.be.revertedWith('Pausable: not paused');
+        await priceOracle.pause();
+        await expect(priceOracle.pause()).to.be.revertedWith('Pausable: paused');
+      });
+
+      it('non admin cannot pause or unpause', async function () {
+        const priceOracleOther = await ethers.getContract('PriceOracle', others[0]);
+        await expect(priceOracleOther.pause()).to.be.revertedWith(errors.manual.notAdmin);
+        await priceOracle.pause();
+        await expect(priceOracleOther.unPause()).to.be.revertedWith(errors.manual.notAdmin);
+      });
+    });
+
     describe('automatic update', function () {
       let minPriceString: string;
       let priceOracle: Contract, postageStamp: Contract;
@@ -191,7 +224,6 @@ describe('PriceOracle', function () {
 
         //initialise, set minimum price
         minPriceString = minimumPrice.toString();
-        await priceOracle.unPause(); // TODO: remove when price oracle is not paused by default.
         await priceOracle.setPrice(minPriceString);
 
         // Set price base
@@ -250,6 +282,17 @@ describe('PriceOracle', function () {
 
         expect(await priceOracle.currentPrice()).to.be.eq(newPrice1);
         expect(await postageStamp.lastPrice()).to.be.eq(newPrice1);
+      });
+
+      it('adjustPrice returns false and does not revert when paused', async function () {
+        const priceOracleU = await ethers.getContract('PriceOracle', updater);
+        await priceOracle.pause();
+        await mineNBlocks(roundLength);
+
+        // Redistribution.claim() calls adjustPrice(), so a paused oracle must not revert.
+        expect(await priceOracleU.callStatic.adjustPrice(1)).to.be.false;
+        await expect(priceOracleU.adjustPrice(1)).to.not.be.reverted;
+        expect(await priceOracle.currentPrice()).to.be.eq(minimumPrice);
       });
 
       it('if redundany factor modulates', async function () {
