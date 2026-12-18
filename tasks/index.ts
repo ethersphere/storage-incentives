@@ -5,3 +5,4 @@ export * from './compare';
 export * from './deployments';
 export * from './status';
 export * from './verifyDeployments';
+export * from './checkDeployment';

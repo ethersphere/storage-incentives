@@ -241,6 +241,83 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 
 ---
 
+### Check Deployment Task
+
+The `check-deployment` task checks the roles and the paused state of the contracts.
+It uses the rules of the [Deployment Checklist](../docs/DEPLOYMENT_CHECKLIST.md).
+If a check fails, the task exits with an error code.
+
+#### Usage
+
+```bash
+# Normal state, and the state after the switch to a new version
+npx hardhat check-deployment --network mainnet
+
+# After the deployment of a new Redistribution, before the switch
+npx hardhat check-deployment --network mainnet --stage before --old Redistribution=0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d
+
+# Read the events from a different RPC
+npx hardhat check-deployment --network mainnet --logs-rpc https://rpc.gnosischain.com
+```
+
+#### Parameters
+
+- `--stage`: `after` (default) or `before`. Use `after` for the normal state and after the switch. Use `before` after the deployment and before the switch.
+- `--old`: the old versions, as `Name=address` pairs with commas between them. The names are `PostageStamp`, `StakeRegistry`, `PriceOracle` and `Redistribution`. This parameter is necessary with `--stage before`. With `--stage after`, it is necessary only for an old PostageStamp or StakeRegistry.
+- `--logs-rpc`: the URL of an RPC for the events (see "Source of the events").
+
+The task reads the current versions from `<network>_deployed.json`.
+It reads the multisig address from `helper-hardhat-config.ts`.
+
+#### How it finds the role holders
+
+The contracts do not store a list of the holders of a role.
+Thus the task reads each `RoleGranted` and `RoleRevoked` event of the contracts.
+From these events, it calculates all holders of each role.
+It confirms each holder with a `hasRole` call.
+
+An account that got a role of a contract at some time is a version of that contract.
+For example, each account that got `REDISTRIBUTOR_ROLE` is a Redistribution version.
+Thus the task finds the old versions of Redistribution and PriceOracle without a list.
+PostageStamp and StakeRegistry hold no role on other contracts, so the task cannot find their old versions.
+
+#### What it checks
+
+The task checks the three rules of the checklist, and prints one result for each rule in a summary.
+
+- **Rule 1**: each contract has a maximum of one unpaused version.
+- **Rule 2**: the multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No other account is an admin or a pauser of a version, current or old. Thus no deployer is an admin.
+- **Rule 3**: each role in the role table of the checklist has the correct holder, and no other holder. Thus no old version holds a role on a current contract. With `--stage before`, the old version still holds the roles and the new version holds none.
+- **Other checks**: the current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused. The multisig has contract code, so it is a Safe and not a single key. On mainnet, a single key is an error. On other networks, the task shows a warning. Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
+
+The task shows the roles that an account holds on an old version as information only.
+These roles have no effect on the current contracts.
+
+Example of the summary:
+
+```
+Summary
+Rule 1  one unpaused version of each contract       PASS
+Rule 2  only the multisig is an admin, no deployer   PASS
+Rule 3  no old version has a role on a current one   FAIL (12)
+Other   paused state, multisig, links                FAIL (2)
+```
+
+#### Source of the events
+
+The task needs an RPC that gives the events from the full block range.
+Many RPCs limit the block range or remove old events.
+The task tries these sources in this sequence and prints the source that it uses:
+
+1. The RPC of the network from `hardhat.config.ts`.
+2. A public RPC: `https://rpc.gnosischain.com` for mainnet.
+3. The Etherscan API, if `.env` contains `ETHERSCAN_API_KEY`. Testnet uses this source.
+
+With `--logs-rpc`, the task uses only that RPC.
+If the events do not show a grant that `hasRole` confirms, the event data is not complete and the task fails.
+
+---
+
 ## Available Tasks Summary
 
 - `status`: Check contract statuses and roles
@@ -250,3 +327,4 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 - `signatures`: Generate ABI signatures for errors and functions
 - `copy`: Use copyBatch function from PostageStamp contract 
 - `verify-deployments`: Verify deployments on Etherscan (API V2) and Blockscout
+- `check-deployment`: Check roles and paused state against the deployment checklist
