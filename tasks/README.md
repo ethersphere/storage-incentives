@@ -241,6 +241,47 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 
 ---
 
+### Check Deployment Task
+
+The `check-deployment` task checks the roles and the paused state of the contracts.
+It uses the rules of the [Deployment Checklist](../docs/DEPLOYMENT_CHECKLIST.md).
+If a check fails, the task fails with a non-zero exit code.
+
+#### Usage
+
+```bash
+# After the switch: check the current versions and the old Redistribution
+npx hardhat check-deployment --network mainnet --old Redistribution=0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d
+
+# Before the switch: the new Redistribution must be paused and hold no role
+npx hardhat check-deployment --network mainnet --stage before --old Redistribution=0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d
+
+# Add more deployer accounts to check
+npx hardhat check-deployment --network testnet --deployers 0xabc...,0xdef...
+```
+
+#### Parameters
+
+- `--stage`: `after` (default) or `before`. Use `after` after the switch. Use `before` after the deployment and before the switch.
+- `--old`: the old versions, as `Name=address` pairs with commas between them. The names are `PostageStamp`, `StakeRegistry`, `PriceOracle` and `Redistribution`.
+- `--deployers`: accounts that must not be an admin or a pauser. The task always adds the `deployer` account of the network, if `.env` has its key.
+
+The task reads the current versions from `<network>_deployed.json`.
+It reads the multisig address from `helper-hardhat-config.ts`.
+
+#### What it checks
+
+- **Rule 1**: an old version and the new version of a contract are not both unpaused.
+- **Paused state**: with `after`, all current versions are unpaused and all old versions are paused. With `before`, the new versions are paused.
+- **Admin**: the multisig has contract code, so it is a Safe and not a single key. The multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No deployer is an admin or a pauser.
+- **Roles**: each role in the role table of the checklist has the correct holder. An old version holds none of these roles. With `before`, the old version still holds the roles and the new version does not hold them yet.
+- **Links**: Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
+
+The contracts do not store a list of the holders of a role.
+Thus the task can check only the expected holders. It cannot find other holders of a role.
+
+---
+
 ## Available Tasks Summary
 
 - `status`: Check contract statuses and roles
@@ -250,3 +291,4 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 - `signatures`: Generate ABI signatures for errors and functions
 - `copy`: Use copyBatch function from PostageStamp contract 
 - `verify-deployments`: Verify deployments on Etherscan (API V2) and Blockscout
+- `check-deployment`: Check roles and paused state against the deployment checklist

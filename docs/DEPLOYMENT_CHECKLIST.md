@@ -37,7 +37,7 @@ To obey Rule 1:
 1. A new version is paused from its deployment until the switch.
 2. Only the multisig unpauses a new version.
 3. The multisig does the switch in one Safe batch. The batch pauses the old version and unpauses the new version in the same transaction.
-4. Do the Rule 1 check before and after each multisig transaction.
+4. Do the Rule 1 check before and after each multisig transaction. The `check-deployment` task does this check (see [Commands for the checks](#commands-for-the-checks)).
 
 Note: the constructors start the contracts unpaused.
 Thus the deployer must pause the new version directly after the deployment, before the deployer gives the admin role to the multisig.
@@ -81,6 +81,7 @@ An old version holds no role on any contract.
 - [ ] The deployer has no role on the new version.
 - [ ] The source code of the new version is verified on the block explorers, the websites that show the chain data (`npx hardhat verify-deployments --network <network>`).
 - [ ] The release tag and the ABI package contain the address of the new version. The ABI package is `go-storage-incentives-abi`. Bee uses it to find the contracts.
+- [ ] `npx hardhat check-deployment --network <network> --stage before --old <Name>=<old address>` passes.
 - [ ] The switch batch is ready. Each call has the correct contract, function, role and address. A simulation of the batch passes, for example in the Safe interface.
 
 ### 3. The switch (one multisig batch)
@@ -101,11 +102,19 @@ Put the calls into one Safe batch in this order:
 - [ ] The old version holds no role on any contract.
 - [ ] The deployer is not an admin on any contract, old or new.
 - [ ] The multisig is the admin of each new version.
+- [ ] `npx hardhat check-deployment --network <network> --old <Name>=<old address>` passes.
 - [ ] In the first full round after the switch, a node completed `commit`, `reveal` and `claim` on the new version. Check the transactions in the block explorer.
 - [ ] `<network>_deployed.json` and the docs contain the new address.
 
 ## Commands for the checks
 
+The `check-deployment` task does most of the checks in one command. It fails if a check fails. For the parameters, see [tasks/README.md](../tasks/README.md#check-deployment-task).
+
+```bash
+npx hardhat check-deployment --network mainnet --old Redistribution=<old address>
+```
+
+To do a check by hand, use the commands below.
 The commands use `cast`, the command-line tool of Foundry.
 Set the variables first:
 
