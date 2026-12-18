@@ -178,7 +178,7 @@ The task checks these points:
 - The current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused.
 - The multisig is a contract. On mainnet, a multisig that is a single key is an error. On other networks, the task shows a warning.
 - The multisig is the admin of each current version, and no other account is an admin or a pauser.
-- No account other than the multisig holds a role on an old version.
+- No account other than the multisig is an admin or a pauser on an old version. The task shows other roles on an old version as information, because they have no effect on the current versions.
 - Each role in the role table has the correct holder, and no other holder.
 - Each contract points to the current versions of the other contracts.
 

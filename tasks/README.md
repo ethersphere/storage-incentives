@@ -286,7 +286,7 @@ PostageStamp and StakeRegistry hold no role on other contracts, so the task cann
 - **Rule 1**: each contract has a maximum of one unpaused version.
 - **Paused state**: the current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused.
 - **Admin**: the multisig has contract code, so it is a Safe and not a single key. On mainnet, a single key is an error. On other networks, the task shows a warning. The multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No other account is an admin or a pauser.
-- **Old versions**: no account other than the multisig holds a role on an old version.
+- **Old versions**: no account other than the multisig is an admin or a pauser on an old version. The task shows other roles on an old version as information, because they have no effect on the current versions.
 - **Roles**: each role in the role table of the checklist has the correct holder, and no other holder. With `--stage before`, the old version still holds the roles and the new version holds none.
 - **Links**: Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
 

@@ -330,7 +330,8 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
     if (failed === failedBeforeAdmin)
       console.log('      no other account is an admin or a pauser on a current version');
 
-    // Old versions: only the multisig can hold a role on them
+    // Old versions: only the multisig can be an admin or a pauser. Another role on an old version
+    // (e.g. an old Redistribution on an old PriceOracle) has no effect on the current versions.
     console.log('\nOld versions');
     const failedBeforeOld = failed;
     for (const [n, a] of stale) {
@@ -338,12 +339,13 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
       const state = await readRoles(readSource, a);
       for (const [r, holders] of state.now) {
         for (const h of holders) {
-          if (h !== multisig && (await has(a, r, h))) check(false, `${h} has ${roleName(r)} on old ${n} ${short(a)}`);
+          if (h === multisig || !(await has(a, r, h))) continue;
+          if (r === ADMIN || r === PAUSER) check(false, `${h} has ${roleName(r)} on old ${n} ${short(a)}`);
+          else console.log(`INFO  ${h} has ${roleName(r)} on old ${n} ${short(a)}`);
         }
       }
     }
-    if (failed === failedBeforeOld)
-      console.log('      no account other than the multisig holds a role on an old version');
+    if (failed === failedBeforeOld) console.log('      only the multisig is an admin or a pauser on an old version');
 
     // Role table: the expected holder holds the role, and nobody else does
     console.log('\nRoles');
