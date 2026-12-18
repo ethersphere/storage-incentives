@@ -124,7 +124,7 @@ contract EchidnaPriceOracleHarness {
     function act_updater_adjustPrice(uint16 redundancy) external {
         _clearPending();
 
-        pendingAdjustPaused = oracle.isPaused();
+        pendingAdjustPaused = oracle.paused();
         pendingPriceBefore = oracle.currentPriceUpScaled();
         pendingLastAdjustedBefore = oracle.lastAdjustedRound();
         pendingAdjustStampCallsBefore = stamp.setPriceCalls();
@@ -186,7 +186,7 @@ contract EchidnaPriceOracleHarness {
         _clearPending();
         (bool ok, bool returned) = rando.callAdjustPrice(redundancy);
         // When not paused, adjustPrice is role-gated and should not succeed for a rando.
-        if (!oracle.isPaused() && ok && returned) unauthorizedAdjustSucceeded = true;
+        if (!oracle.paused() && ok && returned) unauthorizedAdjustSucceeded = true;
     }
 
     function act_rando_trySetPrice(uint32 p) external {
