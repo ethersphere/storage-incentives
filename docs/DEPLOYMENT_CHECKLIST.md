@@ -2,13 +2,19 @@
 
 Use this document for each deployment of a new contract version, on mainnet and on testnet.
 
-**Rule 1: two versions of the same contract must never be unpaused at the same time.**
+These three rules are the most important part. Check them at each deployment, and at any other time:
+
+1. **One unpaused version.** Two versions of the same contract must never be unpaused at the same time.
+2. **No deployer admin.** The deployer must not be an admin of a contract, current or old.
+3. **No old roles on current contracts.** An old version must hold no role on a current contract. If it holds one, revoke the role.
+
 A contract version is one deployed instance of a contract at one address.
 A paused contract rejects its main functions.
+The current version is the version that the network uses. All other versions are old versions.
 
 How to use this document:
 
-1. Read [Rule 1](#rule-1-one-unpaused-version-only).
+1. Read [The three rules](#the-three-rules).
 2. Copy the section [Checklist](#checklist) into the deployment PR.
 3. Do the items in their sequence. Mark each item when it is complete.
 4. If an item fails, stop. Correct the problem before you continue.
@@ -28,10 +34,14 @@ How to use this document:
   - Testnet (Sepolia): `0x265ea98Df7E5B4BE66584E352B069AD9F91d8966`. At this time, this account is a single key and not a Safe. For testnet, read "multisig" as "this account".
 - **Switch**: the multisig batch that stops the old version and starts the new version.
 
-## Rule 1: one unpaused version only
+## The three rules
+
+These rules have priority over all other items in this document.
+The `check-deployment` task checks the three rules and prints one result for each rule (see [The check-deployment task](#the-check-deployment-task)).
+
+### Rule 1: one unpaused version
 
 **Two versions of the same contract must never be unpaused at the same time.**
-This rule has priority over all other items in this document.
 
 Two Redistribution versions use the same StakeRegistry, PostageStamp and PriceOracle.
 Each version accepts commits and claims, and each version can pay the pot to a winner.
@@ -42,11 +52,9 @@ The same type of problem can occur for each contract that holds a role on anothe
 To obey Rule 1:
 
 1. The deployer pauses a new version in the first transaction after its deployment.
-2. A new version gets its roles on the other contracts only in the switch.
-3. Only the multisig unpauses a new version, and only in the switch.
-4. The multisig does the switch in one Safe batch. The batch pauses the old version and unpauses the new version in the same transaction.
-5. An old version stays paused, and it holds no role on any contract.
-6. Run the `check-deployment` task before and after each multisig transaction (see [The check-deployment task](#the-check-deployment-task)).
+2. Only the multisig unpauses a new version, and only in the switch.
+3. The multisig does the switch in one Safe batch. The batch pauses the old version and unpauses the new version in the same transaction.
+4. An old version stays paused.
 
 Note: the constructors start the contracts unpaused.
 Thus a new version is unpaused from its deployment until the deployer pauses it.
@@ -56,6 +64,41 @@ Keep this time as short as possible.
 Note for testnet: the testnet account is not a Safe, so it cannot send a batch.
 Send the calls of the switch as separate transactions, in the same sequence.
 The sequence obeys Rule 1, because the first call pauses the old version and the last call unpauses the new version.
+
+### Rule 2: no deployer admin
+
+**The deployer must not be an admin of a contract, current or old. Only the multisig is an admin.**
+
+The key of the deployer is on a computer, so it is less safe than the multisig.
+An admin can unpause a contract and can grant roles.
+Thus a deployer that is the admin of an old version can start that version again, without the multisig.
+
+To obey Rule 2:
+
+1. After the deployment, the deployer grants the admin role to the multisig.
+2. Then the deployer renounces its admin role. On PostageStamp, it also renounces `PAUSER_ROLE`.
+3. Check the old versions also. A deployer that is the admin of an old version must renounce the role.
+
+### Rule 3: no old roles on current contracts
+
+**On a current contract, only the holders in the role table hold a role. An old version must hold no role on a current contract.**
+
+A role on a current contract gives access to the data and the BZZ of that contract.
+For example, `REDISTRIBUTOR_ROLE` on PostageStamp lets the holder pay the pot.
+An old version that keeps such a role is safe only while it is paused.
+
+To obey Rule 3:
+
+1. A new version gets its roles on the other contracts only in the switch.
+2. The switch revokes each role of the old version on the current contracts.
+3. If an old version holds a role on a current contract, revoke the role with a multisig transaction.
+
+### What you do not need to check
+
+You do not need to check the roles that other accounts hold on an old version that is paused.
+For example, an old Redistribution can hold `PRICE_UPDATER_ROLE` on an old PriceOracle.
+These roles have no effect on the current contracts.
+For an old version, check only two points: it is paused (Rule 1), and only the multisig is its admin (Rule 2).
 
 ## Role table
 
@@ -75,8 +118,8 @@ No other account holds one of these roles.
 | Redistribution | `DEFAULT_ADMIN_ROLE` | Multisig       |
 
 The names PriceOracle and Redistribution in the column "Holder" mean the current version of that contract.
-The deployer holds no role on any contract.
-An old version holds no role on any contract.
+The deployer holds no role on any contract (Rule 2).
+An old version holds no role on a current contract (Rule 3).
 
 ## Checklist
 
@@ -86,7 +129,7 @@ For a different contract, read [Replacement of a different contract](#replacemen
 ### 1. Before the deployment
 
 - [ ] The release PR is in `master`, and CI (the automatic tests on GitHub) passes.
-- [ ] `npx hardhat check-deployment --network <network>` passes. This shows that the start state is correct.
+- [ ] `npx hardhat check-deployment --network <network>` passes for the three rules. This shows that the start state is correct.
 - [ ] You wrote the address of the old version into the deployment PR. The old version is the current version in `<network>_deployed.json`.
 - [ ] The Bee team and the signers of the multisig agreed on the time of the switch. Nodes on an old Bee release cannot play after the switch. Nodes on the new Bee release cannot play before the switch.
 
@@ -97,9 +140,9 @@ For a different contract, read [Replacement of a different contract](#replacemen
 - [ ] The deployer renounced `DEFAULT_ADMIN_ROLE` on the new version. Do this only after the multisig has the role. If the deployer renounces first, nobody can control the contract.
 - [ ] `<network>_deployed.json` contains the address of the new version.
 - [ ] `npx hardhat check-deployment --network <network> --stage before --old Redistribution=<old address>` passes. Read the output and confirm that it shows these points:
-  - [ ] The new version is paused.
-  - [ ] The multisig is the admin of the new version, and no other account is an admin.
-  - [ ] The new version holds no role. The old version still holds its roles.
+  - [ ] Rule 1: the new version is paused.
+  - [ ] Rule 2: the multisig is the admin of the new version, and no other account is an admin.
+  - [ ] Rule 3: the new version holds no role. The old version still holds its roles, and no other old version holds a role.
   - [ ] The new version points to the current StakeRegistry, PostageStamp and PriceOracle.
 - [ ] The source code of the new version is verified on the block explorers, the websites that show the chain data (`npx hardhat verify-deployments --network <network>`).
 - [ ] The release tag and the ABI package contain the address of the new version. The ABI package is `go-storage-incentives-abi`. Bee uses it to find the contracts.
@@ -123,13 +166,9 @@ The batch contains these calls in this sequence:
 ### 4. After the switch
 
 - [ ] `npx hardhat check-deployment --network <network>` passes. Read the output and confirm that it shows these points:
-  - [ ] The old version is paused.
-  - [ ] The new version is unpaused.
-  - [ ] Rule 1: each contract has one unpaused version.
-  - [ ] The new version holds all of its roles from the role table.
-  - [ ] No old version holds a role on any contract.
-  - [ ] The deployer is not an admin on any version, old or new.
-  - [ ] The multisig is the admin of each current version.
+  - [ ] Rule 1: the old version is paused and the new version is unpaused. Each contract has one unpaused version.
+  - [ ] Rule 2: the multisig is the admin of each current version. The deployer is not an admin on any version, old or new.
+  - [ ] Rule 3: the new version holds all of its roles from the role table. No old version holds a role on a current contract.
 - [ ] In the first full round after the switch, a node completed `commit`, `reveal` and `claim` on the new version. Find the transactions in the block explorer.
 - [ ] The deployment status in `docs/DEPLOYMENT.md` contains the new address.
 
@@ -174,13 +213,13 @@ Thus it knows all holders of each role, and it finds the old versions without a 
 
 The task checks these points:
 
-- Rule 1: each contract has a maximum of one unpaused version.
-- The current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused.
-- The multisig is a contract. On mainnet, a multisig that is a single key is an error. On other networks, the task shows a warning.
-- The multisig is the admin of each current version, and no other account is an admin or a pauser.
-- No account other than the multisig is an admin or a pauser on an old version. The task shows other roles on an old version as information, because they have no effect on the current versions.
-- Each role in the role table has the correct holder, and no other holder.
-- Each contract points to the current versions of the other contracts.
+- **Rule 1**: each contract has a maximum of one unpaused version.
+- **Rule 2**: the multisig is the admin of each current version. No other account is an admin or a pauser of a version, current or old.
+- **Rule 3**: each role in the role table has the correct holder, and no other holder. Thus no old version holds a role on a current contract.
+- **Other checks**: the current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused. The multisig is a contract. On mainnet, a multisig that is a single key is an error. On other networks, the task shows a warning. Each contract points to the current versions of the other contracts.
+
+The task ends with a summary that shows one result for each rule.
+The task shows the roles on an old version as information only (see [What you do not need to check](#what-you-do-not-need-to-check)).
 
 The task cannot check these points, so you must check them:
 

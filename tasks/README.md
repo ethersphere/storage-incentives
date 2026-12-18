@@ -283,12 +283,25 @@ PostageStamp and StakeRegistry hold no role on other contracts, so the task cann
 
 #### What it checks
 
+The task checks the three rules of the checklist, and prints one result for each rule in a summary.
+
 - **Rule 1**: each contract has a maximum of one unpaused version.
-- **Paused state**: the current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused.
-- **Admin**: the multisig has contract code, so it is a Safe and not a single key. On mainnet, a single key is an error. On other networks, the task shows a warning. The multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No other account is an admin or a pauser.
-- **Old versions**: no account other than the multisig is an admin or a pauser on an old version. The task shows other roles on an old version as information, because they have no effect on the current versions.
-- **Roles**: each role in the role table of the checklist has the correct holder, and no other holder. With `--stage before`, the old version still holds the roles and the new version holds none.
-- **Links**: Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
+- **Rule 2**: the multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No other account is an admin or a pauser of a version, current or old. Thus no deployer is an admin.
+- **Rule 3**: each role in the role table of the checklist has the correct holder, and no other holder. Thus no old version holds a role on a current contract. With `--stage before`, the old version still holds the roles and the new version holds none.
+- **Other checks**: the current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused. The multisig has contract code, so it is a Safe and not a single key. On mainnet, a single key is an error. On other networks, the task shows a warning. Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
+
+The task shows the roles that an account holds on an old version as information only.
+These roles have no effect on the current contracts.
+
+Example of the summary:
+
+```
+Summary
+Rule 1  one unpaused version of each contract       PASS
+Rule 2  only the multisig is an admin, no deployer   PASS
+Rule 3  no old version has a role on a current one   FAIL (12)
+Other   paused state, multisig, links                FAIL (2)
+```
 
 #### Source of the events
 

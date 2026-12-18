@@ -247,9 +247,14 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
       }
     };
 
+    // Failed checks for each rule of the checklist. Index 0 is for the other checks.
+    const fails = [0, 0, 0, 0];
     let failed = 0;
-    const check = (ok: boolean, text: string) => {
-      if (!ok) failed++;
+    const check = (ok: boolean, text: string, rule = 0) => {
+      if (!ok) {
+        failed++;
+        fails[rule]++;
+      }
       console.log(`${ok ? 'PASS' : 'FAIL'}  ${text}`);
     };
     const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -307,7 +312,7 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
           check(p, `${n} ${a} (${label}) is ${p ? 'paused' : 'UNPAUSED'}`);
         }
       }
-      check(unpaused.length <= 1, `${n}: ${unpaused.length} of ${versions[n].size} known version(s) unpaused`);
+      check(unpaused.length <= 1, `${n}: ${unpaused.length} of ${versions[n].size} known version(s) unpaused`, 1);
     }
 
     // Admin and pauser: the multisig, and nobody else, on every version
@@ -321,9 +326,9 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
     const failedBeforeAdmin = failed;
     for (const n of NAMES) {
       for (const r of adminRoles(n)) {
-        check(await has(cur[n], r, multisig), `multisig has ${roleName(r)} on ${n}`);
+        check(await has(cur[n], r, multisig), `multisig has ${roleName(r)} on ${n}`, 2);
         for (const a of roles[n].now.get(r) ?? []) {
-          if (a !== multisig && (await has(cur[n], r, a))) check(false, `${a} has ${roleName(r)} on ${n}`);
+          if (a !== multisig && (await has(cur[n], r, a))) check(false, `${a} has ${roleName(r)} on ${n}`, 2);
         }
       }
     }
@@ -340,7 +345,7 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
       for (const [r, holders] of state.now) {
         for (const h of holders) {
           if (h === multisig || !(await has(a, r, h))) continue;
-          if (r === ADMIN || r === PAUSER) check(false, `${h} has ${roleName(r)} on old ${n} ${short(a)}`);
+          if (r === ADMIN || r === PAUSER) check(false, `${h} has ${roleName(r)} on old ${n} ${short(a)}`, 2);
           else console.log(`INFO  ${h} has ${roleName(r)} on old ${n} ${short(a)}`);
         }
       }
@@ -354,7 +359,7 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
       const expected = before && holder in old && !(on in old) ? old[holder]! : cur[holder];
       const which = expected === cur[holder] ? holder : `old ${holder}`;
       const holds = await has(cur[on], id(r), expected);
-      check(holds, `${r} on ${on}: ${which} ${short(expected)} holds it`);
+      check(holds, `${r} on ${on}: ${which} ${short(expected)} holds it`, 3);
       if (holds && !roles[on].now.get(id(r))?.has(expected)) {
         check(
           false,
@@ -362,13 +367,13 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
         );
       }
       for (const a of roles[on].now.get(id(r)) ?? []) {
-        if (a !== expected && (await has(cur[on], id(r), a))) check(false, `${r} on ${on}: ${a} also holds it`);
+        if (a !== expected && (await has(cur[on], id(r), a))) check(false, `${r} on ${on}: ${a} also holds it`, 3);
       }
     }
     for (const n of NAMES) {
       const known = new Set([...adminRoles(n), ...ROLE_TABLE.filter(([on]) => on === n).map(([, r]) => id(r))]);
       for (const [r, holders] of roles[n].now) {
-        if (!known.has(r) && holders.size > 0) check(false, `${roleName(r)} on ${n} has holders: ${[...holders]}`);
+        if (!known.has(r) && holders.size > 0) check(false, `${roleName(r)} on ${n} has holders: ${[...holders]}`, 3);
       }
     }
 
@@ -382,6 +387,12 @@ task('check-deployment', 'Check roles and paused state against docs/DEPLOYMENT_C
       );
     }
 
+    const result = (n: number) => (n === 0 ? 'PASS' : `FAIL (${n})`);
+    console.log('\nSummary');
+    console.log(`Rule 1  one unpaused version of each contract       ${result(fails[1])}`);
+    console.log(`Rule 2  only the multisig is an admin, no deployer   ${result(fails[2])}`);
+    console.log(`Rule 3  no old version has a role on a current one   ${result(fails[3])}`);
+    console.log(`Other   paused state, multisig, links                ${result(fails[0])}`);
     console.log('');
     if (failed > 0) {
       console.log(`${failed} check(s) failed.`);

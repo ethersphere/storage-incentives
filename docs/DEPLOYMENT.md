@@ -6,7 +6,7 @@ This guide covers how to deploy and configure the Swarm Storage Incentive contra
 
 ## Checklist
 
-For each deployment, complete the [Deployment Checklist](./DEPLOYMENT_CHECKLIST.md). Rule 1 of the checklist: two versions of the same contract must never be unpaused at the same time.
+For each deployment, complete the [Deployment Checklist](./DEPLOYMENT_CHECKLIST.md). The checklist has three main rules: two versions of the same contract are never unpaused at the same time, the deployer is not an admin of a contract, and an old version holds no role on a current contract.
 
 ## Prerequisites
 
