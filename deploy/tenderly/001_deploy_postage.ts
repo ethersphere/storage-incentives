@@ -1,5 +1,6 @@
 import { DeployFunction } from 'hardhat-deploy/types';
 import { networkConfig } from '../../helper-hardhat-config';
+import { pauseIfNewlyDeployed } from '../../utils/pause';
 
 const func: DeployFunction = async function ({ deployments, getNamedAccounts, network }) {
   const { deploy, log, get } = deployments;
@@ -8,12 +9,15 @@ const func: DeployFunction = async function ({ deployments, getNamedAccounts, ne
   const token = await get('Token');
   const argsStamp = [token.address, 16];
 
-  await deploy('PostageStamp', {
+  const result = await deploy('PostageStamp', {
     from: deployer,
     args: argsStamp,
     log: true,
     waitConfirmations: networkConfig[network.name]?.blockConfirmations || 6,
   });
+
+  // New contracts start paused. Unpause by hand when the switch is ready.
+  await pauseIfNewlyDeployed(deployments, 'PostageStamp', result, deployer);
 
   log('----------------------------------------------------');
 };

@@ -23,6 +23,27 @@ The contracts must be deployed in this specific order due to dependencies:
 6. Role Setup (connects contracts together)
 ```
 
+## New Contracts Start Paused
+
+Do not let two versions of a contract run unpaused at the same time. When the old and the new version both run, nodes can play on both and get unfair results.
+
+For this reason, the deploy scripts pause each new contract immediately after its deployment. This applies to PostageStamp, PriceOracle, StakeRegistry and Redistribution on the mainnet, testnet and Tenderly networks. The local networks do not pause contracts.
+
+- The pause applies only to a new deployment. When hardhat-deploy reuses a deployed contract (same bytecode and arguments), the script does not change it.
+- The deployer sends the `pause()` transaction. This happens before the multisig script (`011_deploy_multisig.ts`) gives the admin role to the multisig.
+- The deploy script fails if the contract is not paused after `pause()`.
+
+A paused contract does not accept `commit`, `reveal`, `claim` or other calls that the pause blocks. The role setup works on a paused contract.
+
+To start the new version:
+
+1. Pause the old version of the contract.
+2. Do a check that the old version is paused.
+3. Call `unPause()` on the new version. On mainnet, the multisig sends this transaction.
+4. Do a check that only the new version is unpaused.
+
+On mainnet, put step 1 and step 3 in one multisig batch. Then the two versions do not run at the same time.
+
 ## Network Configuration
 
 ### Mainnet
