@@ -15,6 +15,7 @@ This directory contains comprehensive documentation for the Swarm storage incent
 ### Deployment
 
 - **[Deployment Guide](./DEPLOYMENT.md)** - How to deploy and configure the contracts
+- **[Deployment Checklist](./DEPLOYMENT_CHECKLIST.md)** - The checks to complete for each deployment
 
 ## System Components
 

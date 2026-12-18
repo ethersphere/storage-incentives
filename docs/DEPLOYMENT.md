@@ -4,6 +4,10 @@
 
 This guide covers how to deploy and configure the Swarm Storage Incentive contracts on various networks.
 
+## Checklist
+
+For each deployment, complete the [Deployment Checklist](./DEPLOYMENT_CHECKLIST.md). Rule 1 of the checklist: two versions of the same contract must never be unpaused at the same time.
+
 ## Prerequisites
 
 - Hardhat development environment
