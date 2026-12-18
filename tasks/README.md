@@ -245,40 +245,63 @@ npx hardhat verify-deployments --network mainnet --contracts Redistribution,Pric
 
 The `check-deployment` task checks the roles and the paused state of the contracts.
 It uses the rules of the [Deployment Checklist](../docs/DEPLOYMENT_CHECKLIST.md).
-If a check fails, the task fails with a non-zero exit code.
+If a check fails, the task exits with an error code.
 
 #### Usage
 
 ```bash
-# After the switch: check the current versions and the old Redistribution
-npx hardhat check-deployment --network mainnet --old Redistribution=0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d
+# Normal state, and the state after the switch to a new version
+npx hardhat check-deployment --network mainnet
 
-# Before the switch: the new Redistribution must be paused and hold no role
+# After the deployment of a new Redistribution, before the switch
 npx hardhat check-deployment --network mainnet --stage before --old Redistribution=0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d
 
-# Add more deployer accounts to check
-npx hardhat check-deployment --network testnet --deployers 0xabc...,0xdef...
+# Read the events from a different RPC
+npx hardhat check-deployment --network mainnet --logs-rpc https://rpc.gnosischain.com
 ```
 
 #### Parameters
 
-- `--stage`: `after` (default) or `before`. Use `after` after the switch. Use `before` after the deployment and before the switch.
-- `--old`: the old versions, as `Name=address` pairs with commas between them. The names are `PostageStamp`, `StakeRegistry`, `PriceOracle` and `Redistribution`.
-- `--deployers`: accounts that must not be an admin or a pauser. The task always adds the `deployer` account of the network, if `.env` has its key.
+- `--stage`: `after` (default) or `before`. Use `after` for the normal state and after the switch. Use `before` after the deployment and before the switch.
+- `--old`: the old versions, as `Name=address` pairs with commas between them. The names are `PostageStamp`, `StakeRegistry`, `PriceOracle` and `Redistribution`. This parameter is necessary with `--stage before`. With `--stage after`, it is necessary only for an old PostageStamp or StakeRegistry.
+- `--logs-rpc`: the URL of an RPC for the events (see "Source of the events").
 
 The task reads the current versions from `<network>_deployed.json`.
 It reads the multisig address from `helper-hardhat-config.ts`.
 
-#### What it checks
-
-- **Rule 1**: an old version and the new version of a contract are not both unpaused.
-- **Paused state**: with `after`, all current versions are unpaused and all old versions are paused. With `before`, the new versions are paused.
-- **Admin**: the multisig has contract code, so it is a Safe and not a single key. The multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No deployer is an admin or a pauser.
-- **Roles**: each role in the role table of the checklist has the correct holder. An old version holds none of these roles. With `before`, the old version still holds the roles and the new version does not hold them yet.
-- **Links**: Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
+#### How it finds the role holders
 
 The contracts do not store a list of the holders of a role.
-Thus the task can check only the expected holders. It cannot find other holders of a role.
+Thus the task reads each `RoleGranted` and `RoleRevoked` event of the contracts.
+From these events, it calculates all holders of each role.
+It confirms each holder with a `hasRole` call.
+
+An account that got a role of a contract at some time is a version of that contract.
+For example, each account that got `REDISTRIBUTOR_ROLE` is a Redistribution version.
+Thus the task finds the old versions of Redistribution and PriceOracle without a list.
+PostageStamp and StakeRegistry hold no role on other contracts, so the task cannot find their old versions.
+
+#### What it checks
+
+- **Rule 1**: each contract has a maximum of one unpaused version.
+- **Paused state**: the current versions are unpaused and the old versions are paused. With `--stage before`, the new version is paused.
+- **Admin**: the multisig has contract code, so it is a Safe and not a single key. On mainnet, a single key is an error. On other networks, the task shows a warning. The multisig is the admin of each current version, and has `PAUSER_ROLE` on PostageStamp. No other account is an admin or a pauser.
+- **Old versions**: no account other than the multisig holds a role on an old version.
+- **Roles**: each role in the role table of the checklist has the correct holder, and no other holder. With `--stage before`, the old version still holds the roles and the new version holds none.
+- **Links**: Redistribution, PriceOracle and StakeRegistry point to the current versions of the other contracts.
+
+#### Source of the events
+
+The task needs an RPC that gives the events from the full block range.
+Many RPCs limit the block range or remove old events.
+The task tries these sources in this sequence and prints the source that it uses:
+
+1. The RPC of the network from `hardhat.config.ts`.
+2. A public RPC: `https://rpc.gnosischain.com` for mainnet.
+3. The Etherscan API, if `.env` contains `ETHERSCAN_API_KEY`. Testnet uses this source.
+
+With `--logs-rpc`, the task uses only that RPC.
+If the events do not show a grant that `hasRole` confirms, the event data is not complete and the task fails.
 
 ---
 
