@@ -38,6 +38,11 @@ const { read, execute } = deployments;
 const phaseLength = 38;
 const roundLength = 152;
 
+// The blocks that a batch pays to the winner of a claim: from its purchase to the start of the claim round.
+// The blocks of the claim round go to the next winner.
+const paidBlocks = (batchBlock: number, claimBlock: number) =>
+  Math.max(claimBlock - (claimBlock % roundLength) - batchBlock, 0);
+
 const increaseRate = [1049417, 1049206, 1048996, 1048786, 1048576, 1048366, 1048156, 1047946, 1047736];
 
 // round anchor after startRoundFixture()
@@ -900,8 +905,8 @@ describe('Redistribution', function () {
           }
 
           const expectedPotPayout =
-            (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-            (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth + // batch in the beforeHook
+            paidBlocks(copyBatch.tx.blockNumber, receipt2.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+            paidBlocks(stampCreatedBlock, receipt2.blockNumber) * price1 * 2 ** batch.depth + // batch in the beforeHook
             (options?.additionalReward ? options?.additionalReward : 0);
 
           expect(await token.balanceOf(node_5)).to.be.eq(expectedPotPayout);
@@ -997,7 +1002,7 @@ describe('Redistribution', function () {
           const receipt2 = await tx2.wait();
           await claimEventChecks(tx2, sanityHash, sanityDepth, {
             additionalReward:
-              (receipt2.blockNumber - copyBatch2.tx.blockNumber) * price1 * 2 ** copyBatch2.postageDepth,
+              paidBlocks(copyBatch2.tx.blockNumber, receipt2.blockNumber) * price1 * 2 ** copyBatch2.postageDepth,
           });
         });
 
@@ -1232,7 +1237,9 @@ describe('Redistribution', function () {
             const postage = await ethers.getContract('PostageStamp', deployer);
             const validityBlockTx = await postage.setMinimumValidityBlocks(1);
             await validityBlockTx.wait();
-            const initialPaymentPerChunk = price1 * 2 - 1;
+            // A batch ends at the start of an expiry bucket. Buy up to the next one.
+            const expiryBucketWidth = await postage.EXPIRY_BUCKET_WIDTH();
+            const initialPaymentPerChunk = expiryBucketWidth.toNumber();
             const batchSize = 2 ** batch.depth;
             const transferAmount = initialPaymentPerChunk * batchSize;
             await mintAndApprove(deployer, deployer, postage.address, transferAmount.toString());
@@ -1244,11 +1251,13 @@ describe('Redistribution', function () {
               '0x00000000000000000000000000000000000000000000000000000000b0bafe77',
               batch.immutable
             );
-            await mineNBlocks(1); // in order to expire batch
-            await postage.expireLimited(1); // remove batch
             const batchReceipt = await batchTx.wait();
             const batchCreatedEvent = batchReceipt.events.filter((e: { event: string }) => e.event === 'BatchCreated');
             const batchId = Buffer.from(arrayify(batchCreatedEvent[0].args[0]));
+            const remaining = await postage.remainingBalance(batchId);
+            await mineNBlocks(Math.ceil(remaining.toNumber() / price1)); // in order to expire batch
+            // No expiry call: the claim must reject the stamp of an expired batch from the block of the expiry.
+            expect(await postage.expiredBatchesExist()).to.be.true;
             const chunkAddr = Buffer.from(proofParams.proof1.proveSegment);
             const { index, signature, timeStamp } = await constructPostageStamp(batchId, chunkAddr, wallet);
 
@@ -1260,6 +1269,7 @@ describe('Redistribution', function () {
             await expect(
               r_node_5.claim(proofParams.proof1, proofParams.proof2, proofParams.proofLast)
             ).to.be.revertedWith(errors.claim.batchDoesNotExist);
+            expect(await postage.expiredBatchesExist()).to.be.true;
           });
 
           it('postage bucket and address bucket do not match', async function () {
@@ -1404,8 +1414,8 @@ describe('Redistribution', function () {
             // https://github.com/ethers-io/ethers.js/discussions/3057?sort=top
 
             const expectedPotPayout =
-              (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-              (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
+              paidBlocks(copyBatch.tx.blockNumber, receipt2.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+              paidBlocks(stampCreatedBlock, receipt2.blockNumber) * price1 * 2 ** batch.depth; // batch in the beforeHook
 
             expect(await token.balanceOf(node_5)).to.be.eq(expectedPotPayout);
 
@@ -1479,8 +1489,8 @@ describe('Redistribution', function () {
             }
 
             const expectedPotPayout =
-              (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-              (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
+              paidBlocks(copyBatch.tx.blockNumber, receipt2.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+              paidBlocks(stampCreatedBlock, receipt2.blockNumber) * price1 * 2 ** batch.depth; // batch in the beforeHook
 
             expect(await token.balanceOf(winnerOwner)).to.be.eq(expectedPotPayout);
 
@@ -1530,8 +1540,8 @@ describe('Redistribution', function () {
             const receipt2 = await tx2.wait();
 
             const expectedPotPayout =
-              (receipt2.blockNumber - copyBatch.tx.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
-              (receipt2.blockNumber - stampCreatedBlock) * price1 * 2 ** batch.depth; // batch in the beforeHook
+              paidBlocks(copyBatch.tx.blockNumber, receipt2.blockNumber) * price1 * 2 ** copyBatch.postageDepth +
+              paidBlocks(stampCreatedBlock, receipt2.blockNumber) * price1 * 2 ** batch.depth; // batch in the beforeHook
             expect(await token.balanceOf(winnerOwner)).to.be.eq(expectedPotPayout);
 
             const sr = await ethers.getContract('StakeRegistry');
