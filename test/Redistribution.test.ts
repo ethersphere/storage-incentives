@@ -1256,8 +1256,8 @@ describe('Redistribution', function () {
             const batchId = Buffer.from(arrayify(batchCreatedEvent[0].args[0]));
             const remaining = await postage.remainingBalance(batchId);
             await mineNBlocks(Math.ceil(remaining.toNumber() / price1)); // in order to expire batch
+            // No expiry call: the claim must reject the stamp of an expired batch from the block of the expiry.
             expect(await postage.expiredBatchesExist()).to.be.true;
-            await postage.expireLimited(1); // remove batch
             const chunkAddr = Buffer.from(proofParams.proof1.proveSegment);
             const { index, signature, timeStamp } = await constructPostageStamp(batchId, chunkAddr, wallet);
 
@@ -1269,6 +1269,7 @@ describe('Redistribution', function () {
             await expect(
               r_node_5.claim(proofParams.proof1, proofParams.proof2, proofParams.proofLast)
             ).to.be.revertedWith(errors.claim.batchDoesNotExist);
+            expect(await postage.expiredBatchesExist()).to.be.true;
           });
 
           it('postage bucket and address bucket do not match', async function () {
